@@ -9,10 +9,18 @@ listen:
     # Leave both empty to listen in plain text (testing only).
     cert: "/etc/letsencrypt/live/example.com/fullchain.pem"
     key:  "/etc/letsencrypt/live/example.com/privkey.pem"
+    # false (default): implicit TLS from the first byte (port 993).
+    # true: listen in plain text and require clients to upgrade with STARTTLS (port 143).
+    starttls: false
+    # Send SIGHUP to the process to reload cert/key without dropping connections.
 
 upstream:
   host: "127.0.0.1"
   port: 10143   # Dovecot after moving it off 993
+  tls: false          # implicit TLS to upstream; not needed on loopback
+  tls_verify: true    # verify the upstream certificate when tls is true
+  # ca_file: "/etc/ssl/certs/dovecot-ca.pem"
+  # server_hostname: "mail.example.com"
 
 semantic:
   url: "http://127.0.0.1:8095"

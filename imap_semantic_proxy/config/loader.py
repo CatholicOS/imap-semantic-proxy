@@ -39,10 +39,13 @@ class TLSConfig:
     Attributes:
         cert: Path to the PEM certificate chain, or ``None`` to listen in plain text.
         key: Path to the PEM private key, or ``None`` to listen in plain text.
+        starttls: Listen in plain text and let clients upgrade with ``STARTTLS`` (typically on
+            port 143) instead of implicit TLS from the first byte (port 993).
     """
 
     cert: Path | None = None
     key: Path | None = None
+    starttls: bool = False
 
     @property
     def enabled(self) -> bool:
@@ -72,10 +75,18 @@ class UpstreamConfig:
     Attributes:
         host: Upstream host name or address.
         port: Upstream TCP port.
+        tls: Connect to upstream with implicit TLS (default: plain TCP, for loopback).
+        tls_verify: Verify the upstream certificate and host name when ``tls`` is on.
+        ca_file: CA bundle used to verify upstream, instead of the system store.
+        server_hostname: Name to verify and send as SNI; defaults to ``host``.
     """
 
     host: str = "127.0.0.1"
     port: int = 10143
+    tls: bool = False
+    tls_verify: bool = True
+    ca_file: Path | None = None
+    server_hostname: str | None = None
 
 
 @dataclass(frozen=True)
@@ -183,22 +194,36 @@ def parse_config(data: Any) -> Config:
     listen_raw = _mapping(root.get("listen", {}), "listen")
     _reject_unknown(listen_raw, {"host", "port", "tls"}, "listen")
     tls_raw = _mapping(listen_raw.get("tls", {}), "listen.tls")
-    _reject_unknown(tls_raw, {"cert", "key"}, "listen.tls")
+    _reject_unknown(tls_raw, {"cert", "key", "starttls"}, "listen.tls")
     cert = _opt_path(tls_raw.get("cert"), "listen.tls.cert")
     key = _opt_path(tls_raw.get("key"), "listen.tls.key")
     if (cert is None) != (key is None):
         raise ConfigError("listen.tls.cert and listen.tls.key must be set together")
+    starttls = _bool(tls_raw.get("starttls", TLSConfig.starttls), "listen.tls.starttls")
+    if starttls and cert is None:
+        raise ConfigError("listen.tls.starttls requires listen.tls.cert and listen.tls.key")
     listen = ListenConfig(
         host=_str(listen_raw.get("host", ListenConfig.host), "listen.host"),
         port=_port(listen_raw.get("port", ListenConfig.port), "listen.port"),
-        tls=TLSConfig(cert=cert, key=key),
+        tls=TLSConfig(cert=cert, key=key, starttls=starttls),
     )
 
     up_raw = _mapping(root.get("upstream", {}), "upstream")
-    _reject_unknown(up_raw, {"host", "port"}, "upstream")
+    _reject_unknown(
+        up_raw, {"host", "port", "tls", "tls_verify", "ca_file", "server_hostname"}, "upstream"
+    )
+    server_hostname = up_raw.get("server_hostname")
     upstream = UpstreamConfig(
         host=_str(up_raw.get("host", UpstreamConfig.host), "upstream.host"),
         port=_port(up_raw.get("port", UpstreamConfig.port), "upstream.port"),
+        tls=_bool(up_raw.get("tls", UpstreamConfig.tls), "upstream.tls"),
+        tls_verify=_bool(
+            up_raw.get("tls_verify", UpstreamConfig.tls_verify), "upstream.tls_verify"
+        ),
+        ca_file=_opt_path(up_raw.get("ca_file"), "upstream.ca_file"),
+        server_hostname=(
+            None if server_hostname is None else _str(server_hostname, "upstream.server_hostname")
+        ),
     )
 
     sem_raw = _mapping(root.get("semantic", {}), "semantic")

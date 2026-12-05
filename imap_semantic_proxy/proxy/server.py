@@ -10,32 +10,11 @@ import ssl
 
 from imap_semantic_proxy.config import Config
 from imap_semantic_proxy.proxy.connection import Connection
+from imap_semantic_proxy.proxy.tls import ServerTLS, build_upstream_context
 
-__all__ = ["ProxyServer", "build_server_ssl_context", "run"]
+__all__ = ["ProxyServer", "run"]
 
 logger = logging.getLogger(__name__)
-
-
-def build_server_ssl_context(config: Config) -> ssl.SSLContext | None:
-    """Build the client-facing TLS context from the configured certificate and key.
-
-    Args:
-        config: The proxy configuration.
-
-    Returns:
-        A server-side TLS context, or ``None`` when TLS is not configured.
-
-    Raises:
-        OSError: If the certificate or key cannot be read.
-        ssl.SSLError: If the certificate or key is invalid.
-    """
-    tls = config.listen.tls
-    if not tls.enabled:
-        return None
-    ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.load_cert_chain(str(tls.cert), str(tls.key))
-    return ctx
 
 
 class ProxyServer:
@@ -43,22 +22,35 @@ class ProxyServer:
 
     Attributes:
         config: The proxy configuration.
-        ssl_context: Client-facing TLS context, or ``None`` for plain TCP.
+        tls: Client-facing TLS, or ``None`` for a plain-text listener.
         connections: Connections currently being served.
     """
 
     config: Config
-    ssl_context: ssl.SSLContext | None
+    tls: ServerTLS | None
     connections: set[Connection]
 
-    def __init__(self, config: Config, ssl_context: ssl.SSLContext | None = None) -> None:
+    def __init__(self, config: Config, tls: ServerTLS | None = None) -> None:
+        """Create a server; call :meth:`start` to bind.
+
+        Args:
+            config: The proxy configuration.
+            tls: Client-facing TLS. With ``config.listen.tls.starttls`` the listener is plain
+                text and the context is used for ``STARTTLS``; otherwise TLS is implicit.
+        """
         self.config = config
-        self.ssl_context = ssl_context
+        self.tls = tls
         self.connections = set()
+        self._upstream_context = build_upstream_context(config.upstream)
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._connections_drained = asyncio.Event()
         self._connections_drained.set()  # initially empty
+
+    @property
+    def implicit_tls(self) -> bool:
+        """Whether TLS starts with the first byte of each connection."""
+        return self.tls is not None and not self.config.listen.tls.starttls
 
     @property
     def sockets(self) -> list[tuple[str, int]]:
@@ -72,24 +64,36 @@ class ProxyServer:
         """The first bound port."""
         return self.sockets[0][1]
 
+    def reload_tls(self) -> bool:
+        """Reload the client-facing certificate without dropping connections.
+
+        Returns:
+            ``True`` if the certificate was reloaded.
+        """
+        return self.tls.reload() if self.tls is not None else False
+
     async def start(self) -> None:
         """Bind the listening socket and start accepting connections."""
         listen = self.config.listen
+        ssl_context: ssl.SSLContext | None = None
+        if self.implicit_tls:
+            assert self.tls is not None
+            ssl_context = self.tls.context
         self._server = await asyncio.start_server(
             self._handle,
             listen.host,
             listen.port,
-            ssl=self.ssl_context,
-            ssl_handshake_timeout=(
-                self.config.proxy.connection_timeout_s if self.ssl_context else None
-            ),
+            ssl=ssl_context,
+            ssl_handshake_timeout=(self.config.proxy.connection_timeout_s if ssl_context else None),
         )
+        mode = "implicit TLS" if self.implicit_tls else "STARTTLS" if self.tls else "plain"
         logger.info(
-            "listening on %s (%s), upstream %s:%d",
+            "listening on %s (%s), upstream %s:%d%s",
             ", ".join(f"{h}:{p}" for h, p in self.sockets),
-            "TLS" if self.ssl_context else "plain",
+            mode,
             self.config.upstream.host,
             self.config.upstream.port,
+            " (TLS)" if self._upstream_context else "",
         )
 
     async def serve_forever(self) -> None:
@@ -124,7 +128,15 @@ class ProxyServer:
                 await asyncio.wait_for(writer.drain(), timeout=5)
             writer.close()
             return
-        conn = Connection(reader, writer, self.config)
+        conn = Connection(
+            reader,
+            writer,
+            self.config,
+            starttls_context=(
+                self.tls.context if self.tls is not None and not self.implicit_tls else None
+            ),
+            upstream_context=self._upstream_context,
+        )
         self.connections.add(conn)
         self._connections_drained.clear()
         if task is not None:
@@ -140,18 +152,20 @@ class ProxyServer:
 
 
 async def run(config: Config) -> None:
-    """Run the proxy until SIGINT or SIGTERM.
+    """Run the proxy until SIGINT or SIGTERM; reload TLS certificates on SIGHUP.
 
     Args:
         config: The proxy configuration.
     """
-    server = ProxyServer(config, build_server_ssl_context(config))
+    server = ProxyServer(config, ServerTLS.from_config(config))
     await server.start()
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
+    with contextlib.suppress(NotImplementedError, AttributeError):
+        loop.add_signal_handler(signal.SIGHUP, server.reload_tls)
     try:
         await stop.wait()
         logger.info("shutting down")

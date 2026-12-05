@@ -1,0 +1,109 @@
+"""Line and literal framing for the IMAP byte stream.
+
+IMAP is line oriented, except that a line ending in a literal marker ``{N}`` (or the
+non-synchronizing ``{N+}`` / ``{N-}`` forms, and ``~{N}`` for literal8) is followed by exactly
+``N`` bytes of opaque data, after which the line continues. These helpers let the relay move
+whole protocol elements without ever interpreting literal data as protocol.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from dataclasses import dataclass
+
+__all__ = ["LineTooLongError", "LiteralSpec", "command_head", "literal_at_end", "read_line"]
+
+_LITERAL_RE = re.compile(rb"~?\{(\d{1,19})([+-]?)\}\r?\n\Z")
+
+
+class LineTooLongError(ValueError):
+    """Raised when a line exceeds the caller's size limit."""
+
+
+@dataclass(frozen=True)
+class LiteralSpec:
+    """A literal announced at the end of a line.
+
+    Attributes:
+        size: Number of literal bytes that follow the line.
+        synchronizing: ``True`` for ``{N}``, where the sender waits for a ``+`` continuation
+            before sending the data; ``False`` for ``{N+}`` and ``{N-}``.
+    """
+
+    size: int
+    synchronizing: bool
+
+
+def literal_at_end(line: bytes) -> LiteralSpec | None:
+    """Return the literal announced at the end of ``line``, if any.
+
+    Args:
+        line: A complete line including its terminating newline.
+
+    Returns:
+        The literal's size and kind, or ``None`` if the line does not end in a literal marker.
+    """
+    m = _LITERAL_RE.search(line)
+    if m is None:
+        return None
+    return LiteralSpec(size=int(m.group(1)), synchronizing=m.group(2) == b"")
+
+
+async def read_line(reader: asyncio.StreamReader, max_len: int | None = None) -> bytes:
+    """Read one line, up to and including the line feed, of any length.
+
+    Unlike :meth:`asyncio.StreamReader.readline`, lines longer than the reader's buffer limit
+    are accumulated rather than rejected (IMAP lines such as ``* SEARCH`` results can be large).
+
+    Args:
+        reader: The stream to read from.
+        max_len: Optional upper bound on the line length.
+
+    Returns:
+        The line including its terminator, a partial line if EOF arrived mid-line, or ``b""``
+        at EOF.
+
+    Raises:
+        LineTooLongError: If the line exceeds ``max_len``.
+    """
+    parts: list[bytes] = []
+    total = 0
+    while True:
+        try:
+            part = await reader.readuntil(b"\n")
+            done = True
+        except asyncio.LimitOverrunError as exc:
+            part = await reader.readexactly(max(exc.consumed, 1))
+            done = False
+        except asyncio.IncompleteReadError as exc:
+            part = exc.partial
+            done = True
+        parts.append(part)
+        total += len(part)
+        if max_len is not None and total > max_len:
+            raise LineTooLongError(f"line exceeds {max_len} bytes")
+        if done:
+            return b"".join(parts)
+
+
+# tag = 1*<ASTRING-CHAR except "+"> (RFC 3501 section 9)
+_TAG = rb"[A-Za-z0-9!#$&',\-./:;<=>?@\[\]^_`|}~]+"
+_COMMAND_HEAD_RE = re.compile(rb"^(" + _TAG + rb") ((?:UID )?[A-Z][A-Z0-9-]*)(?=[ \r\n]|\Z)", re.I)
+
+
+def command_head(line: bytes) -> tuple[str, str] | None:
+    """Extract the tag and command name from the first line of a client command.
+
+    Args:
+        line: The first line of a command.
+
+    Returns:
+        ``(tag, name)`` with the name upper-cased (``"UID SEARCH"`` for UID commands), or
+        ``None`` if the line does not look like a tagged command (for example a SASL response
+        line or the ``DONE`` that ends IDLE).
+    """
+    m = _COMMAND_HEAD_RE.match(line)
+    if m is None:
+        return None
+    return m.group(1).decode("ascii"), m.group(2).decode("ascii").upper()
