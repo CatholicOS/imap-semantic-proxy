@@ -91,7 +91,14 @@ class Connection:
         logger.info("conn=%d accepted from %s", self.id, self.peer)
         try:
             try:
-                self.upstream = await self._connect_upstream()
+                upstream = await self._connect_upstream()
+                if self._closed:
+                    # Shutdown started while we were connecting; discard the upstream socket.
+                    upstream.writer.close()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(upstream.writer.wait_closed(), timeout=5)
+                    return
+                self.upstream = upstream
             except (OSError, TimeoutError) as exc:
                 logger.warning("conn=%d upstream connect failed: %s", self.id, exc)
                 await self._send_bye(b"* BYE [UNAVAILABLE] Upstream server unavailable\r\n")
@@ -121,8 +128,14 @@ class Connection:
         for w in writers:
             w.close()
         for w in writers:
-            with contextlib.suppress(Exception):
+            try:
                 await asyncio.wait_for(w.wait_closed(), timeout=5)
+            except TimeoutError:
+                transport = w.transport
+                if transport is not None:
+                    transport.abort()
+            except Exception:
+                pass
 
     async def _connect_upstream(self) -> Endpoint:
         up = self.config.upstream

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import ssl
+import unittest.mock
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 
@@ -10,6 +12,7 @@ import pytest
 import trustme
 
 from imap_semantic_proxy.config import Config, ListenConfig, ProxyConfig, UpstreamConfig
+from imap_semantic_proxy.proxy.connection import Connection
 from imap_semantic_proxy.proxy.server import ProxyServer
 
 Handler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
@@ -114,7 +117,8 @@ async def test_upstream_eof_closes_client() -> None:
     try:
         r, _w = await asyncio.open_connection("127.0.0.1", proxy.port)
         assert await asyncio.wait_for(r.read(), 2) == b"* BYE going away\r\n"
-        await asyncio.sleep(0)
+        # Wait until session cleanup completes using the drain event.
+        await asyncio.wait_for(proxy._connections_drained.wait(), 2)
         assert not proxy.connections
     finally:
         await proxy.close()
@@ -187,3 +191,84 @@ async def test_tls_listener(echo_upstream: Upstream) -> None:
         w.close()
     finally:
         await proxy.close()
+
+
+async def test_server_close_sessions_concurrently(echo_upstream: Upstream) -> None:
+    """ProxyServer.close() must close all active sessions concurrently, not sequentially.
+
+    Regression for: sequential ``for conn in connections: await conn.close()`` loop
+    that would serialize TLS close delays and make shutdown time proportional to N.
+    """
+    assert echo_upstream.server is not None
+    port = echo_upstream.server.sockets[0].getsockname()[1]
+    proxy = await start_proxy(make_config(port))
+    r1, w1 = await asyncio.open_connection("127.0.0.1", proxy.port)
+    r2, w2 = await asyncio.open_connection("127.0.0.1", proxy.port)
+    await r1.readline()
+    await r2.readline()
+
+    close_delay = 0.3  # seconds per session close
+    orig_close = Connection.close
+
+    async def slow_close(self: Connection) -> None:
+        await asyncio.sleep(close_delay)
+        await orig_close(self)
+
+    with unittest.mock.patch.object(Connection, "close", slow_close):
+        start = asyncio.get_event_loop().time()
+        await asyncio.wait_for(proxy.close(), timeout=close_delay * 2 + 1.0)
+        elapsed = asyncio.get_event_loop().time() - start
+
+    # Sequential close would take >= 2 * close_delay; concurrent close takes ~close_delay.
+    assert elapsed < close_delay * 2 - 0.05, (
+        f"close() took {elapsed:.3f}s — sessions were not closed concurrently"
+    )
+
+    for w in (w1, w2):
+        with contextlib.suppress(Exception):
+            w.close()
+
+
+async def test_upstream_connected_during_shutdown_is_closed(echo_upstream: Upstream) -> None:
+    """An upstream socket that connects while _closed is True must not leak.
+
+    Regression for: ``self.upstream = await self._connect_upstream()`` without
+    checking ``_closed`` first, which left the upstream writer unclosed when
+    ``proxy.close()`` ran between the connect and the assignment.
+    """
+    assert echo_upstream.server is not None
+    port = echo_upstream.server.sockets[0].getsockname()[1]
+    proxy = await start_proxy(make_config(port))
+
+    connect_returned = asyncio.Event()
+    allow_proceed = asyncio.Event()
+    orig_connect = Connection._connect_upstream
+
+    async def stalling_connect(self: Connection):
+        endpoint = await orig_connect(self)
+        # Signal that the upstream connect has returned an Endpoint, then pause
+        # so the test can call proxy.close() before the assignment executes.
+        connect_returned.set()
+        await allow_proceed.wait()
+        return endpoint
+
+    with unittest.mock.patch.object(Connection, "_connect_upstream", stalling_connect):
+        # Open a client connection; _handle will pause inside stalling_connect.
+        client_task = asyncio.create_task(asyncio.open_connection("127.0.0.1", proxy.port))
+        await asyncio.wait_for(connect_returned.wait(), 2)
+
+        # Shut the proxy down while the upstream endpoint has been created but
+        # not yet assigned to self.upstream.
+        close_task = asyncio.create_task(proxy.close())
+        await asyncio.sleep(0)  # let close() set _closed on the connection
+
+        allow_proceed.set()
+        await asyncio.wait_for(close_task, 5)
+
+    assert not proxy.connections
+
+    client_task.cancel()
+    with contextlib.suppress(Exception):
+        await client_task
+    # The upstream handler should have been reached and its connection closed.
+    await asyncio.wait_for(echo_upstream.closed.wait(), 2)

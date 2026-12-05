@@ -57,6 +57,8 @@ class ProxyServer:
         self.connections = set()
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[None]] = set()
+        self._connections_drained = asyncio.Event()
+        self._connections_drained.set()  # initially empty
 
     @property
     def sockets(self) -> list[tuple[str, int]]:
@@ -101,8 +103,10 @@ class ProxyServer:
         """Stop accepting connections and close all active sessions."""
         if self._server is not None:
             self._server.close()
-        for conn in list(self.connections):
-            await conn.close()
+        await asyncio.gather(
+            *(conn.close() for conn in list(self.connections)),
+            return_exceptions=True,
+        )
         for task in list(self._tasks):
             task.cancel()
         if self._tasks:
@@ -122,12 +126,15 @@ class ProxyServer:
             return
         conn = Connection(reader, writer, self.config)
         self.connections.add(conn)
+        self._connections_drained.clear()
         if task is not None:
             self._tasks.add(task)
         try:
             await conn.run()
         finally:
             self.connections.discard(conn)
+            if not self.connections:
+                self._connections_drained.set()
             if task is not None:
                 self._tasks.discard(task)
 
