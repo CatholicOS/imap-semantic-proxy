@@ -363,6 +363,8 @@ class Connection:
         upstream = self.upstream.writer
         tag, name = head if head is not None else (None, None)
         capture = bytearray() if name in TRACKED_COMMANDS else None
+        if tag is not None and capture is None:
+            self.state.on_untracked(tag)
         if tag is not None and name in _CONTINUATION_COMMANDS:
             self._continuation = (tag, name)
         while True:
@@ -370,7 +372,7 @@ class Connection:
             if capture is not None:
                 capture += line
                 if literal is None:
-                    self._track(capture)
+                    self._track(tag, capture)
             wait = None
             if literal is not None and literal.synchronizing and tag is not None:
                 wait = asyncio.get_running_loop().create_future()
@@ -399,11 +401,13 @@ class Connection:
                 raise _ClosedError
             self._count_in(line)
 
-    def _track(self, data: bytearray) -> None:
+    def _track(self, tag: str | None, data: bytearray) -> None:
         try:
             self.state.on_command(parse_command(bytes(data)))
         except ParseError as exc:
             logger.debug("conn=%d cannot parse tracked command: %s", self.id, exc)
+            if tag is not None:
+                self.state.on_untracked(tag)
 
     async def _starttls(self, tag: str) -> None:
         if self.client_tls or self._starttls_context is None:

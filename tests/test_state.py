@@ -138,6 +138,35 @@ def test_authenticate_sasl_ir() -> None:
     assert s.user == "bob@example.com"
 
 
+def test_tag_reuse_cannot_misattribute_login() -> None:
+    # Pipelined: Dovecot answers the first LOGIN OK and rejects the second, but both completions
+    # carry tag x, so the proxy must not credit the success to the victim.
+    s = SessionState()
+    s.on_command(parse_command(b"x LOGIN attacker@example.com pw\r\n"))
+    s.on_command(parse_command(b"x LOGIN victim@example.com wrong\r\n"))
+    s.on_response(b"x OK Logged in\r\n")
+    s.on_response(b"x BAD Already logged in\r\n")
+    assert s.desynchronized
+    assert s.user is None
+    feed(s, b"y SELECT INBOX\r\n", b"* 3 EXISTS\r\n", b"y OK\r\n")
+    assert s.selected is None
+
+
+def test_tag_reuse_with_untracked_command() -> None:
+    s = SessionState()
+    s.on_untracked("x")
+    s.on_command(parse_command(b"x LOGIN victim@example.com wrong\r\n"))
+    s.on_response(b"x OK NOOP completed\r\n")
+    assert s.desynchronized and s.user is None
+
+
+def test_tag_reuse_after_completion_is_fine() -> None:
+    s = SessionState()
+    feed(s, b"a NOOP\r\n", b"a OK\r\n")
+    feed(s, b"a LOGIN alice pw\r\n", b"a OK\r\n")
+    assert not s.desynchronized and s.user == "alice"
+
+
 @pytest.mark.parametrize(
     ("mech", "responses", "user"),
     [
@@ -255,6 +284,16 @@ async def test_framing_survives_rejected_literal(
     await c.command("a4", "SELECT INBOX")
     assert conn.state.selected is not None and conn.state.selected.name == "INBOX"
     assert b"COMPRESS DEFLATE\r\n" not in fake.commands()
+    await c.close()
+
+
+async def test_pipelined_tag_reuse_through_proxy(proxy: ProxyServer, ca: trustme.CA) -> None:
+    c, conn = await connect(proxy, ca)
+    await c.send(b"x NOOP\r\nx LOGIN alice@example.com secret\r\n")
+    await c.until_tagged("x")
+    await c.until_tagged("x")
+    assert conn.state.desynchronized
+    assert conn.state.user is None
     await c.close()
 
 
