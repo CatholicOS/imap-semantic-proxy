@@ -156,9 +156,13 @@ class _NoDuplicateLoader(yaml.SafeLoader):
     def construct_mapping(  # type: ignore[override]
         self, node: yaml.MappingNode, deep: bool = False
     ) -> dict:
-        self.flatten_mapping(node)
+        # Scan for duplicate keys BEFORE flattening so that YAML merge-key (<<) overrides
+        # do not trigger a false duplicate.  Skip merge-key nodes themselves during the scan;
+        # the keys they inject are only visible after flatten_mapping expands them.
         seen: set[object] = set()
         for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                continue
             key = self.construct_object(key_node, deep=deep)
             if key in seen:
                 raise yaml.constructor.ConstructorError(
@@ -168,6 +172,7 @@ class _NoDuplicateLoader(yaml.SafeLoader):
                     key_node.start_mark,
                 )
             seen.add(key)
+        self.flatten_mapping(node)
         return super().construct_mapping(node, deep=deep)
 
 

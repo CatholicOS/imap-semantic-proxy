@@ -14,6 +14,7 @@ import itertools
 import logging
 import re
 import ssl
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from imap_semantic_proxy.config import Config
@@ -97,7 +98,7 @@ class Connection:
         writer: asyncio.StreamWriter,
         config: Config,
         *,
-        starttls_context: ssl.SSLContext | None = None,
+        starttls_context: Callable[[], ssl.SSLContext] | None = None,
         upstream_context: ssl.SSLContext | None = None,
     ) -> None:
         """Create a session for an accepted client connection.
@@ -106,8 +107,10 @@ class Connection:
             reader: The client's stream reader.
             writer: The client's stream writer.
             config: The proxy configuration.
-            starttls_context: Server TLS context for ``STARTTLS``. Pass it only when the
-                listener is plain text and clients must upgrade.
+            starttls_context: Callable returning the current server TLS context for
+                ``STARTTLS``. Pass it only when the listener is plain text and clients
+                must upgrade; calling it at upgrade time ensures a reloaded certificate
+                is presented rather than the one captured at accept time.
             upstream_context: Client TLS context for the upstream connection, if any.
         """
         self.id = next(_ids)
@@ -124,6 +127,10 @@ class Connection:
         # waiting for an upstream '+' continuation; _forward_response signals it.
         self._sync_literal_event: asyncio.Event | None = None
         self._sync_literal_accepted: bool = False
+        # Tag of the command currently waiting for a synchronizing literal.  Only a
+        # tagged response whose tag matches this should trigger rejection; unrelated
+        # completions and untagged responses must be forwarded normally.
+        self._sync_literal_tag: str | None = None
 
     @property
     def peer(self) -> str:
@@ -272,8 +279,11 @@ class Connection:
                     # Client is waiting for '+' before sending the literal bytes; we sent
                     # NO instead, so it will not send them.  Close to avoid a stall.
                     raise _ClosedError
-                # Non-synchronizing literal: bytes are already in flight.  Drain them.
+                # Non-synchronizing literal: bytes are already in flight.  Drain the
+                # literal data and then consume the rest of the command through its CRLF
+                # (which may itself announce further literals that also need draining).
                 await self._drain_literal(lit.size)
+                await self._drain_command_rest()
             return True
         return False
 
@@ -286,6 +296,25 @@ class Connection:
                 raise _ClosedError
             remaining -= len(chunk)
             self._count_in(chunk)
+
+    async def _drain_command_rest(self) -> None:
+        """Discard the continuation line(s) of a command after its literal has been drained.
+
+        After a non-synchronizing literal is consumed, the client sends the rest of the
+        command on the next line (which terminates the command with CRLF).  If that line
+        itself contains another literal, that literal and its following line must also be
+        drained.  This continues until a line with no trailing literal is consumed.
+        """
+        while True:
+            line = await read_line(self.client.reader, _MAX_CLIENT_LINE)
+            if not line:
+                raise _ClosedError
+            self._count_in(line)
+            lit = literal_at_end(line)
+            if lit is None:
+                return  # Reached the CRLF that ends the command.
+            # Another literal in the continuation; drain it and loop for the next line.
+            await self._drain_literal(lit.size)
 
     async def _forward_command(self, line: bytes) -> None:
         """Forward one line and any literal data it announces, unchanged."""
@@ -300,12 +329,17 @@ class Connection:
             await upstream.drain()
             if literal.synchronizing:
                 # Arm the continuation rendezvous.  _forward_response will signal it when
-                # upstream sends '+' (accepted) or any other response (rejected).
+                # upstream sends '+' (accepted) or the matching tagged response (rejected).
+                # Store the command tag so unrelated upstream responses are forwarded
+                # normally without releasing the wait.
+                head = command_head(line)
                 event = asyncio.Event()
+                self._sync_literal_tag = head[0] if head is not None else None
                 self._sync_literal_event = event
                 self._sync_literal_accepted = False
                 await event.wait()
                 self._sync_literal_event = None
+                self._sync_literal_tag = None
                 if not self._sync_literal_accepted:
                     # Upstream rejected the command before requesting the literal bytes;
                     # the client will not send them, so return to command parsing.
@@ -337,7 +371,7 @@ class Connection:
                 raise _ClosedError
             try:
                 await self.client.writer.start_tls(
-                    self._starttls_context,
+                    self._starttls_context(),
                     ssl_handshake_timeout=self.config.proxy.connection_timeout_s,
                 )
             except (OSError, ssl.SSLError, TimeoutError) as exc:
@@ -378,14 +412,35 @@ class Connection:
                 self._sync_literal_accepted = True
                 self._sync_literal_event.set()
                 return
-            # Any other response while a sync literal is pending = command rejected.
-            # Real rejections are simple tagged status lines without literal continuations;
-            # forward the first line only and unblock the command forwarder.
-            client.write(rewrite_capabilities(line, self._capability_policy()))
-            await client.drain()
-            self._sync_literal_accepted = False
-            self._sync_literal_event.set()
-            return
+            # Check whether this response ends the pending command.  Only a tagged response
+            # whose tag matches the waiting command's tag should trigger rejection; untagged
+            # responses and responses for other pipelined commands must be forwarded normally
+            # without releasing the wait (the literal wait continues).
+            pending_tag = self._sync_literal_tag
+            is_rejection = False
+            if pending_tag is None:
+                # No tag was recorded (should not happen in practice); treat any non-'+' as
+                # rejection to preserve the previous behaviour.
+                is_rejection = True
+            elif not line.startswith(b"*"):
+                # Tagged response: check if the tag matches the pending command.
+                resp_tag_end = line.find(b" ")
+                resp_tag = (
+                    line[:resp_tag_end].decode("ascii", errors="replace")
+                    if resp_tag_end > 0
+                    else ""
+                )
+                if resp_tag == pending_tag:
+                    is_rejection = True
+            if is_rejection:
+                # Upstream rejected the pending command; forward the rejection and unblock.
+                client.write(rewrite_capabilities(line, self._capability_policy()))
+                await client.drain()
+                self._sync_literal_accepted = False
+                self._sync_literal_event.set()
+                return
+            # Unrelated response (different tag or untagged): forward it normally and keep
+            # the synchronizing-literal wait armed.
         client.write(rewrite_capabilities(line, self._capability_policy()))
         # Status responses (* OK/NO/BAD/BYE/PREAUTH and tagged OK/NO/BAD) cannot carry
         # literals; skip literal detection to avoid misframing status text as literal data.

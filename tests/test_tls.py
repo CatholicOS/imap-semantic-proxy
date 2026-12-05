@@ -399,9 +399,11 @@ async def test_max_connections_implicit_tls_rejection(ca: trustme.CA, tmp_path: 
             _r2, _w2 = await asyncio.open_connection(
                 "127.0.0.1", proxy.port, ssl=ctx, server_hostname="localhost"
             )
-            data = await asyncio.wait_for(_r2.read(), 3)
-            assert data == b"" or data.startswith(b"* BYE")
-        except (ssl.SSLError, OSError, asyncio.IncompleteReadError):
+            data = await asyncio.wait_for(_r2.read(1024), 3)
+            # An * OK greeting means the proxy accepted the second connection — fail fast.
+            assert not data.startswith(b"* OK"), f"Second connection was accepted: {data!r}"
+            assert data == b"" or data.startswith(b"* BYE"), f"Unexpected response: {data!r}"
+        except (ssl.SSLError, ConnectionError, asyncio.IncompleteReadError):
             pass  # Rejected before or during TLS handshake: also acceptable
     finally:
         await proxy.close()
@@ -451,9 +453,14 @@ async def test_login_nonsync_literal_framing_preserved(ca: trustme.CA, tmp_path:
         # LOGIN with a 7-byte non-synchronizing literal password ({7+}).
         # The literal bytes are "secret\n" — the "\n" means a naive parser would read
         # "secret" as an IMAP line and try to execute it as a command.
-        w.write(b"a1 LOGIN user {7+}\r\nsecret\n")
+        # The command is properly terminated with CRLF after the literal data.
+        w.write(b"a1 LOGIN user {7+}\r\nsecret\n\r\n")
         await w.drain()
         resp = await asyncio.wait_for(r.readline(), 2)
+        # Must be a tagged NO/BAD — the proxy must NOT emit an untagged * BAD first.
+        assert not resp.startswith(b"*"), (
+            f"Got untagged response instead of tagged refusal: {resp!r}"
+        )
         assert b"NO" in resp or b"BAD" in resp
         # Proxy must still be alive: attempt STARTTLS to verify framing is intact.
         assert (await command(r, w, b"a2", b"STARTTLS"))[-1].startswith(b"a2 OK")
@@ -518,7 +525,69 @@ async def test_sync_literal_upstream_rejection_unblocks_parser(
         await up.stop()
 
 
-# -- status response not misframed as literal (connection.py) ---------------------------------
+# -- pipelined command during sync literal wait (connection.py) --------------------------------
+
+
+async def test_sync_literal_unrelated_response_forwarded_before_rejection(
+    tmp_path: Path,
+) -> None:
+    """Pipelined response for another tag must be forwarded without releasing the literal wait.
+
+    When the client sends ``a0 NOOP`` followed by ``a1 APPEND INBOX {20}``, upstream may
+    answer ``a0 OK`` before it answers ``a1``.  That ``a0 OK`` must be forwarded to the client
+    immediately; it must NOT be mistaken for a rejection of the ``a1`` literal.  Only the
+    ``a1 BAD`` (or ``a1 OK``) from upstream should end the literal wait.
+    """
+
+    class PipelinedUpstream(Upstream):
+        """Answers NOOP immediately, then rejects APPEND without granting the literal."""
+
+        def __init__(self) -> None:
+            super().__init__(self.handler_impl)
+            self.received: list[bytes] = []
+
+        async def handler_impl(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            w.write(b"* OK ready\r\n")
+            await w.drain()
+            while line := await r.readline():
+                self.received.append(line)
+                tag, _, rest = line.partition(b" ")
+                cmd = rest.split()[0].upper() if rest.split() else b""
+                if cmd == b"NOOP":
+                    w.write(tag + b" OK done\r\n")
+                elif cmd == b"APPEND":
+                    # Reject without sending '+', so the literal is never granted.
+                    w.write(tag + b" BAD [OVERQUOTA] Quota exceeded\r\n")
+                else:
+                    w.write(tag + b" OK ok\r\n")
+                await w.drain()
+
+    up = PipelinedUpstream()
+    await up.start()
+    proxy = await start_proxy(make_config(up.port))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        assert (await r.readline()).startswith(b"* OK")
+
+        # Pipeline NOOP before APPEND.  Upstream will answer a0 OK before a1 BAD.
+        w.write(b"a0 NOOP\r\na1 APPEND INBOX {20}\r\n")
+        await w.drain()
+
+        # First response must be the NOOP completion (a0 OK), NOT an a1 rejection.
+        first = await asyncio.wait_for(r.readline(), 3)
+        assert first == b"a0 OK done\r\n", f"Expected a0 OK, got {first!r}"
+
+        # Second response is the APPEND rejection (a1 BAD).
+        second = await asyncio.wait_for(r.readline(), 3)
+        assert second.startswith(b"a1 BAD"), f"Expected a1 BAD, got {second!r}"
+
+        # Proxy must have returned to command-parsing mode.
+        noop2 = await asyncio.wait_for(command(r, w, b"a2", b"NOOP"), 3)
+        assert noop2[-1] == b"a2 OK done\r\n"
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
 
 
 async def test_status_response_with_brace_text_not_misframed(tmp_path: Path) -> None:

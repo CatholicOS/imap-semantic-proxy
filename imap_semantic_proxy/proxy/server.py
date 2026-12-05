@@ -129,41 +129,53 @@ class ProxyServer:
                     await asyncio.wait_for(writer.drain(), timeout=5)
             writer.close()
             return
-        if self.implicit_tls:
-            # Do the TLS handshake here (not in start_server) so it is counted above.
-            assert self.tls is not None
-            self._pending += 1
-            try:
-                await writer.start_tls(
-                    self.tls.context,
-                    ssl_handshake_timeout=self.config.proxy.connection_timeout_s,
-                )
-            except (OSError, ssl.SSLError, TimeoutError) as exc:
-                logger.debug("implicit TLS handshake failed: %s", exc)
-                with contextlib.suppress(Exception):
-                    writer.close()
-                return
-            finally:
-                self._pending -= 1
-        conn = Connection(
-            reader,
-            writer,
-            self.config,
-            starttls_context=(
-                self.tls.context if self.tls is not None and not self.implicit_tls else None
-            ),
-            upstream_context=self._upstream_context,
-        )
-        self.connections.add(conn)
-        self._connections_drained.clear()
+        # Register the task before the TLS handshake so that ProxyServer.close() can cancel
+        # it even while the handshake is in progress (pending handshakes otherwise escape
+        # the shutdown).
         if task is not None:
             self._tasks.add(task)
         try:
-            await conn.run()
+            if self.implicit_tls:
+                # Do the TLS handshake here (not in start_server) so it is counted above.
+                assert self.tls is not None
+                self._pending += 1
+                try:
+                    await writer.start_tls(
+                        self.tls.context,
+                        ssl_handshake_timeout=self.config.proxy.connection_timeout_s,
+                    )
+                except (OSError, ssl.SSLError, TimeoutError) as exc:
+                    logger.debug("implicit TLS handshake failed: %s", exc)
+                    with contextlib.suppress(Exception):
+                        writer.close()
+                    return
+                except BaseException:
+                    # Cancellation or other unexpected error: release resources.
+                    with contextlib.suppress(Exception):
+                        writer.close()
+                    raise
+                finally:
+                    self._pending -= 1
+            conn = Connection(
+                reader,
+                writer,
+                self.config,
+                starttls_context=(
+                    (lambda: self.tls.context)  # type: ignore[union-attr]
+                    if self.tls is not None and not self.implicit_tls
+                    else None
+                ),
+                upstream_context=self._upstream_context,
+            )
+            self.connections.add(conn)
+            self._connections_drained.clear()
+            try:
+                await conn.run()
+            finally:
+                self.connections.discard(conn)
+                if not self.connections:
+                    self._connections_drained.set()
         finally:
-            self.connections.discard(conn)
-            if not self.connections:
-                self._connections_drained.set()
             if task is not None:
                 self._tasks.discard(task)
 
