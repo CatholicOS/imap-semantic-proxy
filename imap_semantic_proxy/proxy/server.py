@@ -11,6 +11,7 @@ import ssl
 from imap_semantic_proxy.config import Config
 from imap_semantic_proxy.proxy.connection import Connection
 from imap_semantic_proxy.proxy.tls import ServerTLS, build_upstream_context, upgrade_to_tls
+from imap_semantic_proxy.semantic.client import SemanticClient
 
 __all__ = ["ProxyServer", "run"]
 
@@ -23,14 +24,22 @@ class ProxyServer:
     Attributes:
         config: The proxy configuration.
         tls: Client-facing TLS, or ``None`` for a plain-text listener.
+        semantic: Semantic API client shared by all connections, or ``None`` for a fully
+            transparent proxy.
         connections: Connections currently being served.
     """
 
     config: Config
     tls: ServerTLS | None
+    semantic: SemanticClient | None
     connections: set[Connection]
 
-    def __init__(self, config: Config, tls: ServerTLS | None = None) -> None:
+    def __init__(
+        self,
+        config: Config,
+        tls: ServerTLS | None = None,
+        semantic: SemanticClient | None = None,
+    ) -> None:
         """Create a server; call :meth:`start` to bind.
 
         Args:
@@ -39,6 +48,7 @@ class ProxyServer:
                 text and the context is used for ``STARTTLS``; otherwise TLS is implicit.
                 When omitted, it is built from ``config.listen.tls``, so a configured
                 certificate is never ignored.
+            semantic: Semantic API client for ``~`` searches. The caller owns it and closes it.
 
         Raises:
             OSError: If a configured certificate or key cannot be read.
@@ -46,6 +56,7 @@ class ProxyServer:
         """
         self.config = config
         self.tls = tls if tls is not None else ServerTLS.from_config(config)
+        self.semantic = semantic
         self.connections = set()
         self._upstream_context = build_upstream_context(config.upstream)
         self._server: asyncio.Server | None = None
@@ -173,6 +184,7 @@ class ProxyServer:
                     else None
                 ),
                 upstream_context=self._upstream_context,
+                semantic=self.semantic,
             )
             self.connections.add(conn)
             self._connections_drained.clear()
@@ -193,8 +205,19 @@ async def run(config: Config) -> None:
     Args:
         config: The proxy configuration.
     """
-    server = ProxyServer(config)
-    await server.start()
+    semantic = SemanticClient.from_config(config.semantic) if config.semantic.enabled else None
+    if semantic is not None and not await semantic.health():
+        logger.warning(
+            "semantic API at %s is not healthy; ~ searches will fall back to Dovecot until it is",
+            config.semantic.url,
+        )
+    try:
+        server = ProxyServer(config, semantic=semantic)
+        await server.start()
+    except BaseException:
+        if semantic is not None:
+            await semantic.aclose()
+        raise
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -207,3 +230,5 @@ async def run(config: Config) -> None:
         logger.info("shutting down")
     finally:
         await server.close()
+        if semantic is not None:
+            await semantic.aclose()

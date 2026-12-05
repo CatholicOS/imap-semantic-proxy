@@ -130,3 +130,20 @@ check each item:
 
 Record the results (client versions, date, pass or fail for each item) as a comment on the
 Milestone 1 tracking issue.
+
+## Manual semantic search test (Milestone 2)
+
+Run the Milestone 1 setup with `semantic.enabled: true` and the real `semantic.url` and
+`semantic.token`. Make sure the test mailbox has been indexed by `mail-semantic-search`.
+
+- [ ] **FairEmail**: search the inbox on the server for `~documents about the common good`
+      (or set `~` as the account's default search prefix). The results are messages about the
+      topic, not keyword matches. The proxy log shows
+      `semantic UID SEARCH in INBOX: N hits, M in mailbox`.
+- [ ] **Thunderbird**: run *Search messages* with "Run search on server" and the query
+      `~papal encyclicals on work`
+- [ ] **Keyword searches** without `~` behave exactly as before
+- [ ] **Fallback**: stop the semantic API (or set a wrong token) and repeat a `~` search. The
+      client gets keyword results for the query without `~`, the proxy logs
+      `semantic search failed, using Dovecot`, and the client shows no error.
+- [ ] **Other folders**: a `~` search in a subfolder returns only messages from that folder
