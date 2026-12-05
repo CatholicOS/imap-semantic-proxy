@@ -16,6 +16,7 @@ __all__ = ["Connection", "Endpoint"]
 logger = logging.getLogger(__name__)
 
 _CHUNK_SIZE = 64 * 1024
+_CLOSE_TIMEOUT_S = 5.0
 _ids = itertools.count(1)
 
 
@@ -93,10 +94,8 @@ class Connection:
             try:
                 upstream = await self._connect_upstream()
                 if self._closed:
-                    # Shutdown started while we were connecting; discard the upstream socket.
-                    upstream.writer.close()
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(upstream.writer.wait_closed(), timeout=5)
+                    # close() ran while we were connecting and could not see this socket.
+                    await _close_writer(upstream.writer)
                     return
                 self.upstream = upstream
             except (OSError, TimeoutError) as exc:
@@ -125,17 +124,7 @@ class Connection:
         writers = [self.client.writer]
         if self.upstream is not None:
             writers.append(self.upstream.writer)
-        for w in writers:
-            w.close()
-        for w in writers:
-            try:
-                await asyncio.wait_for(w.wait_closed(), timeout=5)
-            except TimeoutError:
-                transport = w.transport
-                if transport is not None:
-                    transport.abort()
-            except Exception:
-                pass
+        await asyncio.gather(*(_close_writer(w) for w in writers))
 
     async def _connect_upstream(self) -> Endpoint:
         up = self.config.upstream
@@ -185,3 +174,22 @@ class Connection:
             logger.debug(
                 "conn=%d %s stream error: %s", self.id, "client" if inbound else "upstream", exc
             )
+
+
+async def _close_writer(writer: asyncio.StreamWriter) -> None:
+    """Close ``writer`` gracefully, aborting the transport if that does not finish.
+
+    A graceful close waits until buffered data is flushed (and, for TLS, the close_notify
+    exchange). A peer that stops reading never lets that happen, so after
+    ``_CLOSE_TIMEOUT_S``, or if the caller is cancelled, the transport is aborted to release
+    the socket.
+    """
+    writer.close()
+    try:
+        await asyncio.wait_for(writer.wait_closed(), timeout=_CLOSE_TIMEOUT_S)
+    except asyncio.CancelledError:
+        writer.transport.abort()
+        raise
+    except Exception:
+        # TimeoutError, or a connection error raised by wait_closed().
+        writer.transport.abort()
