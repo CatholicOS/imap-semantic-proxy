@@ -1,0 +1,29 @@
+# imap-semantic-proxy configuration.
+# Copy to config/config.yaml and adjust. config/config.yaml is git-ignored.
+
+listen:
+  host: "0.0.0.0"
+  port: 993
+  tls:
+    # PEM certificate chain and private key for client-facing TLS.
+    # Leave both empty to listen in plain text (testing only).
+    cert: "/etc/letsencrypt/live/example.com/fullchain.pem"
+    key:  "/etc/letsencrypt/live/example.com/privkey.pem"
+
+upstream:
+  host: "127.0.0.1"
+  port: 10143   # Dovecot after moving it off 993
+
+semantic:
+  url: "http://127.0.0.1:8095"
+  token: "changeme"
+  timeout_s: 5.0
+  limit: 50       # maximum results requested per search
+  enabled: true   # set to false for a pure transparent proxy
+
+proxy:
+  connection_timeout_s: 30
+  idle_timeout_s: 1800
+  max_connections: 500
+
+log_level: "INFO"
