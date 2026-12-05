@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import itertools
 import logging
+import re
 import ssl
 from dataclasses import dataclass
 
@@ -27,6 +28,15 @@ _CHUNK_SIZE = 64 * 1024
 _CLOSE_TIMEOUT_S = 5.0
 _MAX_CLIENT_LINE = 1024 * 1024
 _ids = itertools.count(1)
+
+# Status responses whose free-form text may legally contain ``{N}`` but that cannot
+# carry a literal continuation.  We skip literal detection on these lines to avoid
+# misframing human-readable status text as a literal announcement.
+_STATUS_RESPONSE_RE = re.compile(
+    rb"^\*\s+(?:OK|NO|BAD|BYE|PREAUTH)\b"
+    rb"|^[A-Za-z0-9!#$&',\-./:;<=>?@\[\]^_`|}~]+\s+(?:OK|NO|BAD)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -110,6 +120,10 @@ class Connection:
         self._activity = _Activity(idle_s=config.proxy.idle_timeout_s)
         self._client_lock = asyncio.Lock()
         self._closed = False
+        # Synchronizing-literal coordination: _forward_command sets this event before
+        # waiting for an upstream '+' continuation; _forward_response signals it.
+        self._sync_literal_event: asyncio.Event | None = None
+        self._sync_literal_accepted: bool = False
 
     @property
     def peer(self) -> str:
@@ -224,7 +238,15 @@ class Connection:
             while line := await read_line(self.client.reader, _MAX_CLIENT_LINE):
                 self._count_in(line)
                 head = command_head(line)
-                if head is not None and await self._intercept(*head):
+                if head is not None:
+                    if await self._intercept(*head, line):
+                        continue
+                elif self._tls_required:
+                    # Cannot parse this as a tagged command while TLS is required; reply
+                    # locally and do NOT forward upstream (prevents any bypass of the guard).
+                    async with self._client_lock:
+                        self.client.writer.write(b"* BAD [PRIVACYREQUIRED] Use STARTTLS first\r\n")
+                        await self.client.writer.drain()
                     continue
                 await self._forward_command(line)
         except (ConnectionError, ssl.SSLError, OSError, asyncio.IncompleteReadError) as exc:
@@ -232,7 +254,7 @@ class Connection:
         except _ClosedError:
             pass
 
-    async def _intercept(self, tag: str, name: str) -> bool:
+    async def _intercept(self, tag: str, name: str, line: bytes) -> bool:
         """Handle commands the proxy answers itself. Returns ``True`` if handled."""
         if name == "STARTTLS":
             await self._starttls(tag)
@@ -242,8 +264,28 @@ class Connection:
             return True
         if name in ("LOGIN", "AUTHENTICATE") and self._tls_required:
             await self._reply(tag, b"NO [PRIVACYREQUIRED] Use STARTTLS first")
+            # Preserve framing: the refused command may carry a literal.  If we do not
+            # consume those bytes, the outer loop reads them as a new command.
+            lit = literal_at_end(line)
+            if lit is not None:
+                if lit.synchronizing:
+                    # Client is waiting for '+' before sending the literal bytes; we sent
+                    # NO instead, so it will not send them.  Close to avoid a stall.
+                    raise _ClosedError
+                # Non-synchronizing literal: bytes are already in flight.  Drain them.
+                await self._drain_literal(lit.size)
             return True
         return False
+
+    async def _drain_literal(self, size: int) -> None:
+        """Discard ``size`` literal bytes arriving from the client."""
+        remaining = size
+        while remaining:
+            chunk = await self.client.reader.read(min(remaining, _CHUNK_SIZE))
+            if not chunk:
+                raise _ClosedError
+            remaining -= len(chunk)
+            self._count_in(chunk)
 
     async def _forward_command(self, line: bytes) -> None:
         """Forward one line and any literal data it announces, unchanged."""
@@ -255,6 +297,19 @@ class Connection:
             if literal is None:
                 await upstream.drain()
                 return
+            await upstream.drain()
+            if literal.synchronizing:
+                # Arm the continuation rendezvous.  _forward_response will signal it when
+                # upstream sends '+' (accepted) or any other response (rejected).
+                event = asyncio.Event()
+                self._sync_literal_event = event
+                self._sync_literal_accepted = False
+                await event.wait()
+                self._sync_literal_event = None
+                if not self._sync_literal_accepted:
+                    # Upstream rejected the command before requesting the literal bytes;
+                    # the client will not send them, so return to command parsing.
+                    return
             await self._copy(self.client.reader, upstream, literal.size, inbound=True)
             line = await read_line(self.client.reader, _MAX_CLIENT_LINE)
             if not line:
@@ -274,6 +329,12 @@ class Connection:
         async with self._client_lock:
             self.client.writer.write(f"{tag} OK Begin TLS negotiation now\r\n".encode())
             await self.client.writer.drain()
+            # Second check: data may have arrived while we waited for _client_lock or
+            # while the OK response was draining.  Such bytes would be read as post-TLS
+            # plaintext after the handshake completes.
+            if getattr(self.client.reader, "_buffer", b""):
+                logger.warning("conn=%d data pipelined after STARTTLS OK; closing", self.id)
+                raise _ClosedError
             try:
                 await self.client.writer.start_tls(
                     self._starttls_context,
@@ -307,14 +368,35 @@ class Connection:
     async def _forward_response(self, reader: asyncio.StreamReader, line: bytes) -> None:
         """Forward one response, including literals, while holding the client lock."""
         client = self.client.writer
+        # If a synchronizing-literal wait is active, intercept '+' continuations and
+        # command-completion responses so _forward_command can decide whether to copy.
+        if self._sync_literal_event is not None:
+            if line.startswith(b"+"):
+                # Server granted the literal: forward the continuation and unblock the sender.
+                client.write(line)
+                await client.drain()
+                self._sync_literal_accepted = True
+                self._sync_literal_event.set()
+                return
+            # Any other response while a sync literal is pending = command rejected.
+            # Real rejections are simple tagged status lines without literal continuations;
+            # forward the first line only and unblock the command forwarder.
+            client.write(rewrite_capabilities(line, self._capability_policy()))
+            await client.drain()
+            self._sync_literal_accepted = False
+            self._sync_literal_event.set()
+            return
         client.write(rewrite_capabilities(line, self._capability_policy()))
-        while (literal := literal_at_end(line)) is not None:
-            await self._copy(reader, client, literal.size, inbound=False)
-            line = await read_line(reader)
-            if not line:
-                break
-            self._count_out(line)
-            client.write(line)
+        # Status responses (* OK/NO/BAD/BYE/PREAUTH and tagged OK/NO/BAD) cannot carry
+        # literals; skip literal detection to avoid misframing status text as literal data.
+        if not _STATUS_RESPONSE_RE.match(line):
+            while (literal := literal_at_end(line)) is not None:
+                await self._copy(reader, client, literal.size, inbound=False)
+                line = await read_line(reader)
+                if not line:
+                    break
+                self._count_out(line)
+                client.write(line)
         await client.drain()
 
     # -- helpers --------------------------------------------------------------------------

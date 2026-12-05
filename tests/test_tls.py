@@ -314,6 +314,44 @@ async def test_upstream_tls(ca: trustme.CA, tmp_path: Path) -> None:
         await up.stop()
 
 
+# -- atomic TLS reload (tls.py) ----------------------------------------------------------------
+
+
+async def test_failed_reload_keeps_context_object(ca: trustme.CA, tmp_path: Path) -> None:
+    """A failed reload must leave self.context unchanged (atomic replace)."""
+    up = CapUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path)
+    tls = ServerTLS(cert, key)
+    original_ctx = tls.context
+    proxy = await start_proxy(make_config(up.port), tls)
+    try:
+        key.write_text("not a key")
+        assert not proxy.reload_tls()
+        # The context object itself must not have changed.
+        assert tls.context is original_ctx
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+async def test_successful_reload_replaces_context_object(ca: trustme.CA, tmp_path: Path) -> None:
+    """A successful reload must replace self.context with the newly loaded context."""
+    up = CapUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path, "localhost")
+    tls = ServerTLS(cert, key)
+    original_ctx = tls.context
+    proxy = await start_proxy(make_config(up.port), tls)
+    try:
+        write_cert(ca, tmp_path, "localhost")  # renewal overwrites files
+        assert proxy.reload_tls()
+        assert tls.context is not original_ctx
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
 async def test_upstream_tls_verification_failure(ca: trustme.CA, tmp_path: Path) -> None:
     up_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     trustme.CA().issue_cert("dovecot.test").configure_cert(up_ctx)  # untrusted CA
@@ -335,6 +373,213 @@ async def test_upstream_tls_verification_failure(ca: trustme.CA, tmp_path: Path)
     try:
         r, _w = await asyncio.open_connection("127.0.0.1", proxy.port)
         assert (await asyncio.wait_for(r.readline(), 3)).startswith(b"* BYE")
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+# -- admission before TLS handshake (server.py) ------------------------------------------------
+
+
+async def test_max_connections_implicit_tls_rejection(ca: trustme.CA, tmp_path: Path) -> None:
+    """With implicit TLS, max_connections must be enforced before the TLS handshake."""
+    up = CapUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path)
+    proxy = await start_proxy(make_config(up.port, max_connections=1), ServerTLS(cert, key))
+    ctx = client_context(ca)
+    try:
+        r1, _w1 = await asyncio.open_connection(
+            "127.0.0.1", proxy.port, ssl=ctx, server_hostname="localhost"
+        )
+        assert (await r1.readline()).startswith(b"* OK")
+        # Second connection should be rejected: either SSL error (rejected before handshake)
+        # or connection closed silently.
+        try:
+            _r2, _w2 = await asyncio.open_connection(
+                "127.0.0.1", proxy.port, ssl=ctx, server_hostname="localhost"
+            )
+            data = await asyncio.wait_for(_r2.read(), 3)
+            assert data == b"" or data.startswith(b"* BYE")
+        except (ssl.SSLError, OSError, asyncio.IncompleteReadError):
+            pass  # Rejected before or during TLS handshake: also acceptable
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+# -- malformed line while TLS required (connection.py) ----------------------------------------
+
+
+async def test_malformed_line_before_starttls_replied_locally(
+    ca: trustme.CA, tmp_path: Path
+) -> None:
+    """Unparseable lines while TLS is required must be answered locally, not forwarded."""
+    up = CapUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path)
+    config = with_tls(make_config(up.port), cert, key, starttls=True)
+    proxy = await start_proxy(config, ServerTLS(cert, key))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        # Send a line with an invalid tag character (double-quote)
+        w.write(b'"bad tag CAPABILITY\r\n')
+        await w.drain()
+        resp = await asyncio.wait_for(r.readline(), 2)
+        assert resp.startswith(b"* BAD")
+        assert up.received == []  # malformed line never reached upstream
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+# -- LOGIN with non-synchronizing literal (connection.py) -------------------------------------
+
+
+async def test_login_nonsync_literal_framing_preserved(ca: trustme.CA, tmp_path: Path) -> None:
+    """After refusing LOGIN with a non-sync literal, the next command must not be misread."""
+    up = CapUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path)
+    config = with_tls(make_config(up.port), cert, key, starttls=True)
+    proxy = await start_proxy(config, ServerTLS(cert, key))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        # LOGIN with a 7-byte non-synchronizing literal password ({7+}).
+        # The literal bytes are "secret\n" — the "\n" means a naive parser would read
+        # "secret" as an IMAP line and try to execute it as a command.
+        w.write(b"a1 LOGIN user {7+}\r\nsecret\n")
+        await w.drain()
+        resp = await asyncio.wait_for(r.readline(), 2)
+        assert b"NO" in resp or b"BAD" in resp
+        # Proxy must still be alive: attempt STARTTLS to verify framing is intact.
+        assert (await command(r, w, b"a2", b"STARTTLS"))[-1].startswith(b"a2 OK")
+        # "secret\n" bytes were part of the literal — they must NOT reach upstream.
+        assert all(b"secret" not in line for line in up.received)
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+# -- synchronizing literal upstream rejection (connection.py) ---------------------------------
+
+
+async def test_sync_literal_upstream_rejection_unblocks_parser(
+    tmp_path: Path,
+) -> None:
+    """When upstream rejects a command before '+', the parser must unblock and read on."""
+
+    class RejectLiteralUpstream(Upstream):
+        """Fake Dovecot that returns BAD for any APPEND command."""
+
+        def __init__(self) -> None:
+            super().__init__(self.handler_impl)
+            self.received: list[bytes] = []
+
+        async def handler_impl(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            w.write(b"* OK ready\r\n")
+            await w.drain()
+            while line := await r.readline():
+                self.received.append(line)
+                tag, _, rest = line.partition(b" ")
+                cmd = rest.split()[0].upper() if rest.split() else b""
+                if cmd == b"APPEND":
+                    w.write(tag + b" BAD [OVERQUOTA] Quota exceeded\r\n")
+                elif cmd == b"NOOP":
+                    w.write(tag + b" OK done\r\n")
+                else:
+                    w.write(tag + b" OK ok\r\n")
+                await w.drain()
+
+    up = RejectLiteralUpstream()
+    await up.start()
+    proxy = await start_proxy(make_config(up.port))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        assert (await r.readline()).startswith(b"* OK")
+
+        # Send APPEND with synchronizing literal; upstream will reject without sending '+'
+        w.write(b"a1 APPEND INBOX {20}\r\n")
+        await w.drain()
+        # Proxy must not hang; the BAD response must arrive.
+        resp = await asyncio.wait_for(r.readline(), 3)
+        assert resp.startswith(b"a1 BAD")
+
+        # Proxy must have returned to command-parsing mode.
+        noop = await asyncio.wait_for(command(r, w, b"a2", b"NOOP"), 3)
+        assert noop[-1] == b"a2 OK done\r\n"
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+# -- status response not misframed as literal (connection.py) ---------------------------------
+
+
+async def test_status_response_with_brace_text_not_misframed(tmp_path: Path) -> None:
+    """Status text ending in {N} must not trigger literal ingestion."""
+
+    class BraceUpstream(Upstream):
+        """Returns a status response whose text ends with {5} (legal status text)."""
+
+        def __init__(self) -> None:
+            super().__init__(self.handler_impl)
+
+        async def handler_impl(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            w.write(b"* OK Server is running {1000}\r\n")
+            await w.drain()
+            while line := await r.readline():
+                tag, _, _ = line.partition(b" ")
+                w.write(tag + b" OK done\r\n")
+                await w.drain()
+
+    up = BraceUpstream()
+    await up.start()
+    proxy = await start_proxy(make_config(up.port))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        # Greeting contains {1000}; proxy must NOT try to read 1000 bytes from upstream.
+        greeting = await asyncio.wait_for(r.readline(), 3)
+        assert b"OK" in greeting
+        assert b"1000" in greeting
+        # Proxy must still be functional after the greeting.
+        noop = await asyncio.wait_for(command(r, w, b"a1", b"NOOP"), 3)
+        assert noop[-1] == b"a1 OK done\r\n"
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+# -- second pipelined-data check in STARTTLS (connection.py) ----------------------------------
+
+
+async def test_starttls_second_pipeline_check(ca: trustme.CA, tmp_path: Path) -> None:
+    """Data sent after STARTTLS OK but before the TLS handshake must close the connection."""
+    up = CapUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path)
+    config = with_tls(make_config(up.port), cert, key, starttls=True)
+    proxy = await start_proxy(config, ServerTLS(cert, key))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        w.write(b"a1 STARTTLS\r\n")
+        await w.drain()
+        ok = await asyncio.wait_for(r.readline(), 2)
+        assert ok.startswith(b"a1 OK")
+        # Inject plaintext before the client performs the TLS handshake.
+        w.write(b"a2 LOGIN injected pass\r\n")
+        await w.drain()
+        # Proxy must close the connection.
+        result = await asyncio.wait_for(r.read(), 3)
+        assert result == b""
+        assert up.received == []
     finally:
         await proxy.close()
         await up.stop()

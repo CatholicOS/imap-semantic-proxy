@@ -135,6 +135,33 @@ def test_url_various_control_chars_rejected(url: str) -> None:
         parse_config({"semantic": {"url": url}})
 
 
+def test_duplicate_yaml_key_rejected(tmp_path: Path) -> None:
+    """Duplicate YAML keys must be rejected (last-wins would silently disable TLS)."""
+    p = tmp_path / "dup.yaml"
+    p.write_text(
+        "listen:\n"
+        "  tls:\n"
+        "    cert: /a.pem\n"
+        "    key: /a.pem\n"
+        "    cert: null\n"  # duplicate key — would clear TLS if accepted
+    )
+    with pytest.raises(ConfigError, match="invalid YAML"):
+        load_config(p)
+
+
+def test_non_finite_timeout_rejected() -> None:
+    """Non-finite timeout values (inf, nan) must be rejected."""
+    import math
+
+    with pytest.raises(ConfigError):
+        parse_config({"semantic": {"timeout_s": float("inf")}})
+    with pytest.raises(ConfigError):
+        parse_config({"proxy": {"idle_timeout_s": float("nan")}})
+    # Finite positive values must still be accepted.
+    cfg = parse_config({"semantic": {"timeout_s": 1e10}})
+    assert math.isfinite(cfg.semantic.timeout_s)
+
+
 def test_main_check_config() -> None:
     assert main(["--config", str(EXAMPLE), "--check-config"]) == 0
 

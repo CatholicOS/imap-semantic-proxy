@@ -59,16 +59,21 @@ class ServerTLS:
     def reload(self) -> bool:
         """Reload the certificate and key from disk.
 
+        The new certificate chain is loaded entirely into a fresh context.  Only if that
+        succeeds is ``self.context`` replaced, so a failed reload leaves the live context
+        unchanged and new handshakes continue to use the previous certificate.
+
         Returns:
             ``True`` on success. On failure the error is logged and the previous certificate
             stays in use.
         """
         try:
-            self._new_context().load_cert_chain(str(self.cert), str(self.key))
-            self.context.load_cert_chain(str(self.cert), str(self.key))
+            new_ctx = self._new_context()
+            new_ctx.load_cert_chain(str(self.cert), str(self.key))
         except (OSError, ssl.SSLError) as exc:
             logger.error("TLS reload failed, keeping previous certificate: %s", exc)
             return False
+        self.context = new_ctx
         logger.info("TLS certificate reloaded from %s", self.cert)
         return True
 

@@ -38,9 +38,12 @@ async def test_bidirectional_forwarding(echo_upstream: Upstream) -> None:
     try:
         r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
         assert await r.readline() == b"* OK fake ready\r\n"
-        # Line-structured, like all IMAP traffic: the relay forwards whole lines.
+        # Non-synchronizing literals ({N+}): the client sends bytes immediately without
+        # waiting for a '+' continuation.  Using {N} here would require the echo server
+        # to issue proper '+' responses, which it does not.
         payload = b"".join(
-            b"a%d APPEND INBOX {%d}\r\n" % (i, 4000) + os.urandom(4000) + b"\r\n" for i in range(75)
+            b"a%d APPEND INBOX {%d+}\r\n" % (i, 4000) + os.urandom(4000) + b"\r\n"
+            for i in range(75)
         )
         w.write(payload)
         await w.drain()

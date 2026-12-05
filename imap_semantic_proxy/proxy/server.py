@@ -46,6 +46,7 @@ class ProxyServer:
         self._tasks: set[asyncio.Task[None]] = set()
         self._connections_drained = asyncio.Event()
         self._connections_drained.set()  # initially empty
+        self._pending: int = 0  # connections completing an implicit TLS handshake
 
     @property
     def implicit_tls(self) -> bool:
@@ -75,16 +76,13 @@ class ProxyServer:
     async def start(self) -> None:
         """Bind the listening socket and start accepting connections."""
         listen = self.config.listen
-        ssl_context: ssl.SSLContext | None = None
-        if self.implicit_tls:
-            assert self.tls is not None
-            ssl_context = self.tls.context
+        # Never pass ssl= to start_server for implicit TLS.  Instead the handshake is done
+        # manually inside _handle so that admission control (max_connections) can run before
+        # the CPU-intensive TLS handshake begins.
         self._server = await asyncio.start_server(
             self._handle,
             listen.host,
             listen.port,
-            ssl=ssl_context,
-            ssl_handshake_timeout=(self.config.proxy.connection_timeout_s if ssl_context else None),
         )
         mode = "implicit TLS" if self.implicit_tls else "STARTTLS" if self.tls else "plain"
         logger.info(
@@ -121,13 +119,32 @@ class ProxyServer:
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
-        if len(self.connections) >= self.config.proxy.max_connections:
+        # Admission: count established sessions + connections currently in a TLS handshake.
+        if len(self.connections) + self._pending >= self.config.proxy.max_connections:
             logger.warning("connection limit (%d) reached", self.config.proxy.max_connections)
-            with contextlib.suppress(Exception):
-                writer.write(b"* BYE [UNAVAILABLE] Too many connections\r\n")
-                await asyncio.wait_for(writer.drain(), timeout=5)
+            if not self.implicit_tls:
+                # Plain / STARTTLS connections: send a readable rejection before closing.
+                with contextlib.suppress(Exception):
+                    writer.write(b"* BYE [UNAVAILABLE] Too many connections\r\n")
+                    await asyncio.wait_for(writer.drain(), timeout=5)
             writer.close()
             return
+        if self.implicit_tls:
+            # Do the TLS handshake here (not in start_server) so it is counted above.
+            assert self.tls is not None
+            self._pending += 1
+            try:
+                await writer.start_tls(
+                    self.tls.context,
+                    ssl_handshake_timeout=self.config.proxy.connection_timeout_s,
+                )
+            except (OSError, ssl.SSLError, TimeoutError) as exc:
+                logger.debug("implicit TLS handshake failed: %s", exc)
+                with contextlib.suppress(Exception):
+                    writer.close()
+                return
+            finally:
+                self._pending -= 1
         conn = Connection(
             reader,
             writer,

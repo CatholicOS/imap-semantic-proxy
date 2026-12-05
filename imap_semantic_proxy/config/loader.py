@@ -145,6 +145,32 @@ class Config:
 _LOG_LEVELS = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"}
 
 
+class _NoDuplicateLoader(yaml.SafeLoader):
+    """YAML loader that raises on duplicate mapping keys.
+
+    ``yaml.safe_load`` silently keeps the last value for a repeated key.  A second
+    ``listen.tls`` block with no ``cert`` or ``key`` would therefore clear TLS silently.
+    This loader rejects such documents with a descriptive error.
+    """
+
+    def construct_mapping(  # type: ignore[override]
+        self, node: yaml.MappingNode, deep: bool = False
+    ) -> dict:
+        self.flatten_mapping(node)
+        seen: set[object] = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
 def load_config(path: str | Path) -> Config:
     """Read and validate a YAML configuration file.
 
@@ -165,7 +191,7 @@ def load_config(path: str | Path) -> Config:
     except OSError as exc:
         raise ConfigError(f"cannot read config file {p}: {exc}") from exc
     try:
-        data = yaml.safe_load(text)
+        data = yaml.load(text, Loader=_NoDuplicateLoader)
     except yaml.YAMLError as exc:
         # Report only the problem description and its position; never include source
         # snippets or token values, which may contain secrets.
