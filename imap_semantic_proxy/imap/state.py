@@ -7,6 +7,13 @@ in, which mailbox is selected, its UIDVALIDITY, and its message count.
 Only ``LOGIN``, ``AUTHENTICATE``, ``SELECT``, ``EXAMINE``, ``CLOSE``, ``UNSELECT`` and
 ``LOGOUT`` are interpreted. A state change takes effect when Dovecot's tagged ``OK`` arrives,
 not when the command is sent, so a failed command leaves the state as Dovecot sees it.
+
+The tag is what ties a response to its command, so the tags of *all* outstanding commands are
+tracked. If a client reuses a tag that is still outstanding, the proxy can no longer tell which
+command a completion belongs to. The session is then marked desynchronized and stops reporting a
+user or a selected mailbox. Otherwise a client could, for example, pipeline
+``x LOGIN self pw`` and ``x LOGIN victim wrong`` and get its own successful login credited to
+the victim.
 """
 
 from __future__ import annotations
@@ -87,13 +94,16 @@ class SessionState:
 
     Attributes:
         phase: The current RFC 3501 state.
-        user: The authenticated user, once known.
-        selected: The selected mailbox, or ``None``.
+        user: The authenticated user, once known. Always ``None`` once desynchronized.
+        selected: The selected mailbox, or ``None``. Always ``None`` once desynchronized.
+        desynchronized: Set permanently when a client reuses an outstanding tag, so responses
+            can no longer be attributed to commands.
     """
 
     phase: Phase = Phase.NOT_AUTHENTICATED
     user: str | None = None
     selected: SelectedMailbox | None = None
+    desynchronized: bool = False
     _pending: dict[str, _Pending] = field(default_factory=dict, repr=False)
     _selecting: _Pending | None = field(default=None, repr=False)
     _authenticating: _Pending | None = field(default=None, repr=False)
@@ -109,10 +119,14 @@ class SessionState:
         """Record a tracked command that is being forwarded upstream.
 
         Args:
-            command: The parsed command. Commands not in :data:`TRACKED_COMMANDS` are ignored.
+            command: The parsed command. Commands not in :data:`TRACKED_COMMANDS` only have
+                their tag recorded.
         """
         name = command.name
         if name not in TRACKED_COMMANDS:
+            self.on_untracked(command.tag)
+            return
+        if not self._claim_tag(command.tag):
             return
         pending = _Pending(kind=name)
         args = command.args
@@ -133,6 +147,29 @@ class SessionState:
             )
             self._selecting = pending
         self._pending[command.tag] = pending
+
+    def on_untracked(self, tag: str) -> None:
+        """Record the tag of a forwarded command that does not affect session state.
+
+        Args:
+            tag: The command's tag.
+        """
+        if self._claim_tag(tag):
+            self._pending[tag] = _Pending(kind="OTHER")
+
+    def _claim_tag(self, tag: str) -> bool:
+        if tag in self._pending:
+            self._desynchronize(f"tag {tag!r} reused while still outstanding")
+            return False
+        return not self.desynchronized
+
+    def _desynchronize(self, reason: str) -> None:
+        if not self.desynchronized:
+            logger.warning("session state desynchronized (%s); semantic search disabled", reason)
+        self.desynchronized = True
+        self.user = None
+        self.selected = None
+        self._selecting = self._authenticating = None
 
     def on_auth_continuation(self, line: bytes) -> None:
         """Record a SASL client response sent during ``AUTHENTICATE``.
@@ -172,6 +209,10 @@ class SessionState:
         self._selecting = self._authenticating = None
 
     def _on_untagged(self, line: bytes) -> None:
+        if self.desynchronized:
+            if line[2:6].upper() == b"BYE ":
+                self.phase = Phase.LOGOUT
+            return
         target = (
             self._selecting.mailbox
             if self._selecting is not None and self._selecting.mailbox is not None
@@ -193,7 +234,7 @@ class SessionState:
 
     def _on_tagged(self, tag: str, status: str, line: bytes) -> None:
         pending = self._pending.pop(tag, None)
-        if pending is None:
+        if pending is None or self.desynchronized:
             return
         if pending is self._selecting:
             self._selecting = None
