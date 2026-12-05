@@ -204,6 +204,8 @@ def parse_config(data: Any) -> Config:
     sem_raw = _mapping(root.get("semantic", {}), "semantic")
     _reject_unknown(sem_raw, {"url", "token", "timeout_s", "limit", "enabled"}, "semantic")
     url = _str(sem_raw.get("url", SemanticConfig.url), "semantic.url")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ConfigError("semantic.url must not contain control characters")
     try:
         _parsed = urlparse(url)
         _ = _parsed.port  # accessing .port raises ValueError for an out-of-range port

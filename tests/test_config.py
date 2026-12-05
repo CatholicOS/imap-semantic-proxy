@@ -113,6 +113,28 @@ def test_timeout_overflow_rejected() -> None:
         parse_config({"semantic": {"timeout_s": 10**400}})
 
 
+def test_url_control_char_rejected() -> None:
+    """semantic.url with a control character must be rejected before urlparse normalises it."""
+    # urlparse strips \n, \r, \t before splitting — a URL like "http:\n//host" would
+    # otherwise pass scheme and hostname checks while storing the original newline.
+    with pytest.raises(ConfigError, match="control characters"):
+        parse_config({"semantic": {"url": "http:\n//localhost:8095"}})
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://\x00host:8095",  # NUL (< 0x20)
+        "http://host:8095\x7f",  # DEL (== 0x7F)
+        "http:\r\n//host:8095",  # CR+LF
+        "http:\t//host:8095",  # TAB (0x09, < 0x20)
+    ],
+)
+def test_url_various_control_chars_rejected(url: str) -> None:
+    with pytest.raises(ConfigError, match="control characters"):
+        parse_config({"semantic": {"url": url}})
+
+
 def test_main_check_config() -> None:
     assert main(["--config", str(EXAMPLE), "--check-config"]) == 0
 
