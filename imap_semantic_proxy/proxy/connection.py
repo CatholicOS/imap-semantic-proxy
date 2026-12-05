@@ -2,8 +2,24 @@
 
 Both directions are relayed one protocol element at a time: a line, plus any literal data it
 announces, is forwarded unchanged. Framing does not change the bytes on the wire. It gives the
-proxy safe points where it can answer a command itself (STARTTLS) or rewrite a response line
-(capability lists) without splitting another response.
+proxy safe points where it can answer a command itself (STARTTLS, semantic SEARCH) or rewrite a
+response line (capability lists) without splitting another response.
+
+Semantic search
+    A ``SEARCH`` / ``UID SEARCH`` whose search key starts with ``~`` is answered by the proxy
+    and never forwarded as is:
+
+    1. Wait until Dovecot has completed every earlier pipelined command, so the session state
+       (user, selected mailbox) reflects them and responses stay in order.
+    2. Ask the semantic API for the user's best matches and keep those in the selected mailbox.
+    3. Send Dovecot a proxy-internal ``[UID] SEARCH UID <set>``. Dovecot turns the UIDs into
+       sequence numbers (or drops expunged UIDs for ``UID SEARCH``). The ``* SEARCH`` reply is
+       diverted to the proxy, not the client.
+    4. Send the client ``* SEARCH ...`` and a tagged ``OK``.
+
+    If anything fails (API error or timeout, nobody logged in, no mailbox selected, Dovecot not
+    answering), the command goes to Dovecot with the ``~`` removed. The client gets ordinary
+    keyword results and never sees an error caused by the semantic path.
 """
 
 from __future__ import annotations
@@ -15,14 +31,29 @@ import logging
 import re
 import ssl
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from imap_semantic_proxy.config import Config
 from imap_semantic_proxy.imap.capability import CapabilityPolicy, rewrite_capabilities
 from imap_semantic_proxy.imap.framing import command_head, literal_at_end, read_line
-from imap_semantic_proxy.imap.parser import ParseError, parse_command
+from imap_semantic_proxy.imap.parser import (
+    CommandTooLargeError,
+    ParseError,
+    PassThrough,
+    SemanticSearch,
+    classify_search,
+    parse_command,
+    read_command,
+)
+from imap_semantic_proxy.imap.response import continuation, search_response, tagged
 from imap_semantic_proxy.imap.state import TRACKED_COMMANDS, SessionState
 from imap_semantic_proxy.proxy.tls import upgrade_to_tls
+from imap_semantic_proxy.semantic.client import SemanticClient, SemanticSearchError
+from imap_semantic_proxy.semantic.mapper import (
+    build_resolve_command,
+    parse_search_response,
+    uids_for_mailbox,
+)
 
 __all__ = ["Connection", "Endpoint"]
 
@@ -33,6 +64,8 @@ _CLOSE_TIMEOUT_S = 5.0
 _MAX_CLIENT_LINE = 1024 * 1024
 _MAX_CAPTURE = 64 * 1024  # largest tracked command (LOGIN, SELECT, ...) kept for parsing
 _CONTINUATION_COMMANDS = frozenset({"AUTHENTICATE", "IDLE"})
+_SEARCH_COMMANDS = frozenset({"SEARCH", "UID SEARCH"})
+_MAX_SEARCH_COMMAND = 1024 * 1024
 _ids = itertools.count(1)
 
 # Status responses whose free-form text may legally contain ``{N}`` but that cannot
@@ -78,6 +111,15 @@ class _ClosedError(Exception):
     """Internal: the session must end now."""
 
 
+@dataclass
+class _InternalCommand:
+    """A command the proxy sent to Dovecot itself; its responses are not forwarded."""
+
+    tag: str
+    done: asyncio.Future[list[int] | None]
+    numbers: list[int] = field(default_factory=list)
+
+
 class Connection:
     """A single proxied client session.
 
@@ -109,6 +151,7 @@ class Connection:
         *,
         starttls_context: Callable[[], ssl.SSLContext] | None = None,
         upstream_context: ssl.SSLContext | None = None,
+        semantic: SemanticClient | None = None,
     ) -> None:
         """Create a session for an accepted client connection.
 
@@ -121,6 +164,8 @@ class Connection:
                 must upgrade; calling it at upgrade time ensures a reloaded certificate
                 is presented rather than the one captured at accept time.
             upstream_context: Client TLS context for the upstream connection, if any.
+            semantic: Shared semantic API client. ``None`` disables interception, and the
+                proxy is then fully transparent.
         """
         self.id = next(_ids)
         self.client = Endpoint(reader, writer)
@@ -141,6 +186,13 @@ class Connection:
         self._continuation_active = False
         # Pending answer to a synchronizing literal: True for "+", False if the command ended.
         self._literal_wait: tuple[str, asyncio.Future[bool]] | None = None
+        self._semantic = semantic
+        # Tags forwarded to Dovecot and not yet completed; the event is set when there are none.
+        self._outstanding: set[str] = set()
+        self._upstream_idle = asyncio.Event()
+        self._upstream_idle.set()
+        self._internal: _InternalCommand | None = None
+        self._internal_ids = itertools.count(1)
 
     @property
     def peer(self) -> str:
@@ -270,6 +322,9 @@ class Connection:
                 if head is not None:
                     if await self._intercept(*head, line):
                         continue
+                    if self._semantic is not None and head[1] in _SEARCH_COMMANDS:
+                        await self._search(line, head[0])
+                        continue
                 elif self._tls_required:
                     # Cannot parse this as a tagged command while TLS is required; reply
                     # locally and do NOT forward upstream (prevents any bypass of the guard).
@@ -344,6 +399,109 @@ class Connection:
                 raise _ClosedError
             await self._drain_literal(lit.size)
 
+    # -- semantic search ------------------------------------------------------------------
+
+    async def _search(self, line: bytes, tag: str) -> None:
+        """Read a complete SEARCH command and answer it semantically or pass it on."""
+        try:
+            data = await read_command(
+                self.client.reader,
+                line,
+                on_continuation=self._send_continuation,
+                max_size=_MAX_SEARCH_COMMAND,
+            )
+        except CommandTooLargeError:
+            logger.warning("conn=%d SEARCH command too large; closing", self.id)
+            await self._reply(tag, b"BAD Command too large")
+            raise _ClosedError from None
+        self._count_in(data[len(line) :])
+        result = classify_search(data)
+        if isinstance(result, PassThrough):
+            await self._send_upstream(tag, result.raw)
+            return
+        try:
+            numbers = await self._semantic_numbers(result)
+        except SemanticSearchError as exc:
+            logger.warning("conn=%d semantic search failed, using Dovecot: %s", self.id, exc)
+            numbers = None
+        if numbers is None:
+            await self._send_upstream(tag, result.fallback)
+            return
+        async with self._client_lock:
+            self.client.writer.write(
+                search_response(numbers) + tagged(tag, "OK", "SEARCH completed (semantic)")
+            )
+            await self.client.writer.drain()
+
+    async def _semantic_numbers(self, search: SemanticSearch) -> list[int] | None:
+        """Run a semantic search. Returns ``None`` when the caller should fall back."""
+        assert self._semantic is not None
+        if not await self._wait_upstream_idle():
+            logger.warning("conn=%d upstream busy; semantic search falls back", self.id)
+            return None
+        state = self.state
+        mailbox = state.selected
+        if state.user is None or mailbox is None:
+            logger.debug("conn=%d no user or mailbox; semantic search falls back", self.id)
+            return None
+        results = await self._semantic.search(state.user, search.query)
+        uids = uids_for_mailbox(results, mailbox)
+        logger.info(
+            "conn=%d semantic %s in %s: %d hits, %d in mailbox",
+            self.id,
+            "UID SEARCH" if search.uid_mode else "SEARCH",
+            mailbox.name,
+            len(results),
+            len(uids),
+        )
+        if not uids:
+            return []
+        return await self._resolve(uids, uid_mode=search.uid_mode)
+
+    async def _resolve(self, uids: list[int], *, uid_mode: bool) -> list[int] | None:
+        """Have Dovecot map candidate UIDs to the client's answer (see module docstring)."""
+        assert self.upstream is not None
+        tag = f"isp{self.id}.{next(self._internal_ids)}"
+        internal = _InternalCommand(tag, asyncio.get_running_loop().create_future())
+        self._internal = internal
+        self.upstream.writer.write(build_resolve_command(tag, uids, uid_mode=uid_mode))
+        await self.upstream.writer.drain()
+        try:
+            # shield: on timeout the command stays registered so its late reply is still
+            # diverted from the client.
+            return await asyncio.wait_for(
+                asyncio.shield(internal.done), self.config.proxy.connection_timeout_s
+            )
+        except TimeoutError:
+            logger.warning("conn=%d upstream did not answer the UID lookup", self.id)
+            return None
+
+    async def _wait_upstream_idle(self) -> bool:
+        try:
+            await asyncio.wait_for(
+                self._upstream_idle.wait(), self.config.proxy.connection_timeout_s
+            )
+        except TimeoutError:
+            return False
+        return self._internal is None
+
+    async def _send_continuation(self) -> None:
+        async with self._client_lock:
+            self.client.writer.write(continuation())
+            await self.client.writer.drain()
+
+    async def _send_upstream(self, tag: str, data: bytes) -> None:
+        """Forward a complete command the proxy has already read (no sync literals)."""
+        assert self.upstream is not None
+        self._expect(tag)
+        self.state.on_untracked(tag)
+        self.upstream.writer.write(data)
+        await self.upstream.writer.drain()
+
+    def _expect(self, tag: str) -> None:
+        self._outstanding.add(tag)
+        self._upstream_idle.clear()
+
     async def _forward_continuation(self, line: bytes) -> None:
         """Forward a client line sent inside AUTHENTICATE or IDLE (SASL data, ``DONE``)."""
         assert self.upstream is not None and self._continuation is not None
@@ -370,6 +528,7 @@ class Connection:
         tag, name = head if head is not None else (None, None)
         capture = bytearray() if name in TRACKED_COMMANDS else None
         if tag is not None and name is not None:
+            self._expect(tag)
             # Claim the tag before any of the command reaches Dovecot.
             if capture is None:
                 self.state.on_untracked(tag)
@@ -479,15 +638,33 @@ class Connection:
             line = greeting
             while line:
                 self._count_out(line)
-                self._observe_response(line)
-                async with self._client_lock:
-                    # Stays set if forwarding is interrupted part-way through the response.
-                    self._response_open = True
-                    await self._forward_response(reader, line)
-                    self._response_open = False
+                if not self._divert_internal(line):
+                    self._observe_response(line)
+                    async with self._client_lock:
+                        # Stays set if forwarding is interrupted part-way through the response.
+                        self._response_open = True
+                        await self._forward_response(reader, line)
+                        self._response_open = False
                 line = await self._read_upstream_line(reader)
         except (ConnectionError, ssl.SSLError, OSError, asyncio.IncompleteReadError) as exc:
             logger.debug("conn=%d upstream stream ended: %r", self.id, exc)
+
+    def _divert_internal(self, line: bytes) -> bool:
+        """Consume responses to the proxy's own command. Returns ``True`` if consumed."""
+        internal = self._internal
+        if internal is None:
+            return False
+        numbers = parse_search_response(line)
+        if numbers is not None:
+            internal.numbers.extend(numbers)
+            return True
+        if line.startswith(internal.tag.encode("ascii") + b" "):
+            self._internal = None
+            ok = line[len(internal.tag) + 1 :].upper().startswith(b"OK")
+            if not internal.done.done():
+                internal.done.set_result(internal.numbers if ok else None)
+            return True
+        return False
 
     def _observe_response(self, line: bytes) -> None:
         """Update session and framing state from a response before the client sees it."""
@@ -499,6 +676,9 @@ class Connection:
             elif self._continuation is not None:
                 self._continuation_active = True
         elif tag is not None:
+            self._outstanding.discard(tag)
+            if not self._outstanding:
+                self._upstream_idle.set()
             if self._continuation is not None and self._continuation[0] == tag:
                 self._end_continuation()
             if wait is not None and wait[0] == tag and not wait[1].done():

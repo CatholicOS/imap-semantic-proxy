@@ -17,6 +17,7 @@ from imap_semantic_proxy.config import (
 )
 from imap_semantic_proxy.proxy.server import ProxyServer
 from imap_semantic_proxy.proxy.tls import ServerTLS
+from imap_semantic_proxy.semantic.client import SemanticClient
 
 Handler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
 
@@ -69,8 +70,10 @@ def make_config(upstream_port: int, **proxy: float) -> Config:
     )
 
 
-async def start_proxy(config: Config, tls: ServerTLS | None = None) -> ProxyServer:
-    server = ProxyServer(config, tls)
+async def start_proxy(
+    config: Config, tls: ServerTLS | None = None, semantic: SemanticClient | None = None
+) -> ProxyServer:
+    server = ProxyServer(config, tls, semantic)
     await server.start()
     return server
 
