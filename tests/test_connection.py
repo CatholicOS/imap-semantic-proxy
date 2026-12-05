@@ -399,8 +399,12 @@ async def test_cancelled_close_before_helpers_run_releases_sockets(
             await closing
         await asyncio.sleep(0)  # let transport.abort() take effect
         released = socket_released(conn)
+        assert conn.upstream is not None
+        upstream_sock = conn.upstream.writer.get_extra_info("socket")
+        upstream_released = upstream_sock is not None and upstream_sock.fileno() == -1
         client.close()
         assert released
+        assert upstream_released
     finally:
         monkeypatch.setattr("imap_semantic_proxy.proxy.connection._CLOSE_TIMEOUT_S", 0.3)
         await asyncio.wait_for(proxy.close(), 5)
