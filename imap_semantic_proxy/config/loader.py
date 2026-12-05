@@ -145,54 +145,58 @@ class Config:
 _LOG_LEVELS = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"}
 
 
+_MERGE_TAG = "tag:yaml.org,2002:merge"
+
+
 class _NoDuplicateLoader(yaml.SafeLoader):
     """YAML loader that raises on duplicate mapping keys.
 
     ``yaml.safe_load`` silently keeps the last value for a repeated key.  A second
     ``listen.tls`` block with no ``cert`` or ``key`` would therefore clear TLS silently.
     This loader rejects such documents with a descriptive error.
+
+    The check runs over the composed node graph *before* any construction, because
+    ``flatten_mapping`` mutates nodes in place: once a mapping containing a merge key
+    (``<<``) has been flattened, it holds both the merged and the overriding entry for the
+    same key, which would otherwise be mistaken for a duplicate when that anchored mapping is
+    merged again elsewhere.  Every mapping in the graph is checked exactly once, including
+    inline and aliased merge operands and mappings nested inside them; merge keys themselves
+    are never constructed (they have no constructor of their own) and do not count as keys.
     """
 
-    def construct_mapping(  # type: ignore[override]
-        self, node: yaml.MappingNode, deep: bool = False
-    ) -> dict:
-        # Scan for duplicate keys BEFORE flattening so that YAML merge-key (<<) overrides
-        # do not trigger a false duplicate.  Skip merge-key nodes themselves during the scan;
-        # the keys they inject are only visible after flatten_mapping expands them.
-        seen: set[object] = set()
-        for key_node, value_node in node.value:
-            if key_node.tag == "tag:yaml.org,2002:merge":
-                # Also scan merge operands for duplicate keys before flatten_mapping
-                # expands them.  A merge operand can be a single mapping or a sequence
-                # of mappings; check each one independently.
-                operands = (
-                    value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
-                )
-                for operand in operands:
-                    if isinstance(operand, yaml.MappingNode):
-                        op_seen: set[object] = set()
-                        for op_key_node, _ in operand.value:
-                            op_key = self.construct_object(op_key_node, deep=deep)
-                            if op_key in op_seen:
-                                raise yaml.constructor.ConstructorError(
-                                    "while constructing a mapping",
-                                    operand.start_mark,
-                                    f"found duplicate key {op_key!r} in merge operand",
-                                    op_key_node.start_mark,
-                                )
-                            op_seen.add(op_key)
+    def construct_document(self, node: yaml.Node) -> Any:
+        """Reject duplicate keys anywhere in the document, then construct it normally."""
+        self._check_duplicate_keys(node)
+        return super().construct_document(node)
+
+    def _check_duplicate_keys(self, root: yaml.Node) -> None:
+        visited: set[int] = set()
+        stack: list[yaml.Node] = [root]
+        while stack:
+            node = stack.pop()
+            if id(node) in visited:
                 continue
-            key = self.construct_object(key_node, deep=deep)
-            if key in seen:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    f"found duplicate key {key!r}",
-                    key_node.start_mark,
-                )
-            seen.add(key)
-        self.flatten_mapping(node)
-        return super().construct_mapping(node, deep=deep)
+            visited.add(id(node))
+            if isinstance(node, yaml.SequenceNode):
+                stack.extend(node.value)
+            elif isinstance(node, yaml.MappingNode):
+                seen: set[object] = set()
+                for key_node, value_node in node.value:
+                    stack.append(value_node)
+                    if key_node.tag == _MERGE_TAG:
+                        continue
+                    stack.append(key_node)
+                    if not isinstance(key_node, yaml.ScalarNode):
+                        continue
+                    key = self.construct_object(key_node, deep=True)
+                    if key in seen:
+                        raise yaml.constructor.ConstructorError(
+                            "while constructing a mapping",
+                            node.start_mark,
+                            f"found duplicate key {key!r}",
+                            key_node.start_mark,
+                        )
+                    seen.add(key)
 
 
 def load_config(path: str | Path) -> Config:

@@ -175,6 +175,37 @@ def test_duplicate_key_in_merge_operand_rejected(tmp_path: Path) -> None:
         load_config(p)
 
 
+def test_duplicate_key_in_nested_merge_operand_rejected(tmp_path: Path) -> None:
+    """A duplicate inside a merge operand nested in another operand is still found."""
+    p = tmp_path / "nested_merge_dup.yaml"
+    p.write_text("listen:\n  <<:\n    <<: {host: a, host: b}\n")
+    with pytest.raises(ConfigError, match="duplicate key 'host'"):
+        load_config(p)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Overriding a merged key is the point of merge keys, not a duplicate.
+        "x-base: &b {host: a}\nlisten:\n  <<: *b\n  host: b\n",
+        # A merge key inside an inline operand must not be constructed as a key.
+        "x-base: &b {port: 1}\nlisten:\n  <<: {<<: *b, host: b}\n",
+        # Merging an anchored mapping that itself overrides a merged key: PyYAML flattens
+        # that node in place, so it must not be re-scanned afterwards as a duplicate.
+        "x-a: &a {host: a}\nx-b: &b {<<: *a, host: b}\nlisten:\n  <<: *b\n",
+        # A sequence of merge operands.
+        "x-a: &a {host: a}\nx-b: &b {port: 1}\nlisten: {<<: [*a, *b], host: c}\n",
+    ],
+)
+def test_merge_keys_without_duplicates_accepted(tmp_path: Path, text: str) -> None:
+    """Negative control: valid merge-key documents must load without a duplicate error."""
+    import yaml
+
+    from imap_semantic_proxy.config.loader import _NoDuplicateLoader
+
+    assert yaml.load(text, Loader=_NoDuplicateLoader)["listen"]
+
+
 def test_non_finite_timeout_rejected() -> None:
     """Non-finite timeout values (inf, nan) must be rejected."""
     import math
