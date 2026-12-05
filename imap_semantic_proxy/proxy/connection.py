@@ -124,7 +124,15 @@ class Connection:
         writers = [self.client.writer]
         if self.upstream is not None:
             writers.append(self.upstream.writer)
-        await asyncio.gather(*(_close_writer(w) for w in writers))
+        try:
+            await asyncio.gather(*(_close_writer(w) for w in writers))
+        except asyncio.CancelledError:
+            # If gather() is cancelled before the _close_writer tasks start, neither
+            # writer.close() nor transport.abort() will have run; force-abort every socket
+            # here so we don't leak file descriptors.
+            for w in writers:
+                w.transport.abort()
+            raise
 
     async def _connect_upstream(self) -> Endpoint:
         up = self.config.upstream

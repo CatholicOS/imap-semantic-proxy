@@ -374,3 +374,33 @@ async def test_upstream_connected_during_close_is_closed() -> None:
     finally:
         await proxy.close()
         await up.stop()
+
+
+async def test_cancelled_close_before_helpers_run_releases_sockets(
+    flood_upstream: Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling close() before _close_writer bodies start still releases all sockets.
+
+    Regression: without catching CancelledError in close(), if asyncio.gather() propagated
+    cancellation to child tasks before they ran, writer.close() and transport.abort() were
+    never called, leaking file descriptors.  One event-loop yield is enough for close() to
+    start and schedule the gather, but may not be enough for each child task to begin running.
+    """
+    monkeypatch.setattr("imap_semantic_proxy.proxy.connection._CLOSE_TIMEOUT_S", 60)
+    assert flood_upstream.server is not None
+    port = flood_upstream.server.sockets[0].getsockname()[1]
+    proxy = await start_proxy(make_config(port))
+    try:
+        conn, client = await stuck_session(proxy)
+        closing = asyncio.create_task(conn.close())
+        await asyncio.sleep(0)  # let close() start; child tasks scheduled but may not have run
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        await asyncio.sleep(0)  # let transport.abort() take effect
+        released = socket_released(conn)
+        client.close()
+        assert released
+    finally:
+        monkeypatch.setattr("imap_semantic_proxy.proxy.connection._CLOSE_TIMEOUT_S", 0.3)
+        await asyncio.wait_for(proxy.close(), 5)
