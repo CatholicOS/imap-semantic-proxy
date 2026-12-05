@@ -393,18 +393,13 @@ async def test_max_connections_implicit_tls_rejection(ca: trustme.CA, tmp_path: 
             "127.0.0.1", proxy.port, ssl=ctx, server_hostname="localhost"
         )
         assert (await r1.readline()).startswith(b"* OK")
-        # Second connection should be rejected: either SSL error (rejected before handshake)
-        # or connection closed silently.
-        try:
-            _r2, _w2 = await asyncio.open_connection(
+        # Second connection must be rejected before the TLS handshake completes.
+        # A successful open_connection means the proxy admitted the connection, which fails
+        # the requirement that admission is enforced before the handshake.
+        with pytest.raises((ssl.SSLError, ConnectionError, OSError)):
+            await asyncio.open_connection(
                 "127.0.0.1", proxy.port, ssl=ctx, server_hostname="localhost"
             )
-            data = await asyncio.wait_for(_r2.read(1024), 3)
-            # An * OK greeting means the proxy accepted the second connection — fail fast.
-            assert not data.startswith(b"* OK"), f"Second connection was accepted: {data!r}"
-            assert data == b"" or data.startswith(b"* BYE"), f"Unexpected response: {data!r}"
-        except (ssl.SSLError, ConnectionError, asyncio.IncompleteReadError):
-            pass  # Rejected before or during TLS handshake: also acceptable
     finally:
         await proxy.close()
         await up.stop()
