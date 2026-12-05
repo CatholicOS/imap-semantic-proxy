@@ -107,6 +107,17 @@ async def test_search_timeout() -> None:
         await make_client(handler).search("u", "q")
 
 
+async def test_overall_deadline_enforced() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(5)  # a transport that never times out by itself
+        return httpx.Response(200, json=[])
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = SemanticClient("http://api.test", "t", timeout_s=0.1, http=http)
+    with pytest.raises(SemanticSearchError, match="timed out"):
+        await client.search("u", "q")
+
+
 async def test_search_connection_error() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("refused", request=request)

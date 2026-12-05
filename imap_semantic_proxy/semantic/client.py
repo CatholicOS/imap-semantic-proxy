@@ -8,6 +8,7 @@ before falling back to Dovecot.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from dataclasses import dataclass
@@ -156,15 +157,18 @@ class SemanticClient:
         await self.aclose()
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        # httpx timeouts apply per operation (connect, each read), so a slow or trickling
+        # server could exceed timeout_s overall. asyncio.timeout bounds the whole request.
         try:
-            response = await self._http.request(
-                method,
-                self.base_url + path,
-                headers=self._headers,
-                timeout=self._timeout,
-                **kwargs,
-            )
-        except httpx.TimeoutException as exc:
+            async with asyncio.timeout(self._timeout):
+                response = await self._http.request(
+                    method,
+                    self.base_url + path,
+                    headers=self._headers,
+                    timeout=self._timeout,
+                    **kwargs,
+                )
+        except (TimeoutError, httpx.TimeoutException) as exc:
             raise SemanticSearchError(f"{method} {path} timed out") from exc
         except httpx.HTTPError as exc:
             raise SemanticSearchError(f"{method} {path} failed: {exc!r}") from exc
