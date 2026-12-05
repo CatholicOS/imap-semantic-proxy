@@ -314,6 +314,12 @@ class Connection:
             if lit is None:
                 return  # Reached the CRLF that ends the command.
             # Another literal in the continuation; drain it and loop for the next line.
+            # Synchronizing literals require a '+' continuation that we will never send
+            # (we are in a rejection path and not forwarding to upstream).  Close the
+            # connection so the client is not left waiting for a continuation that will
+            # never arrive.
+            if lit.synchronizing:
+                raise _ClosedError
             await self._drain_literal(lit.size)
 
     async def _forward_command(self, line: bytes) -> None:

@@ -160,8 +160,27 @@ class _NoDuplicateLoader(yaml.SafeLoader):
         # do not trigger a false duplicate.  Skip merge-key nodes themselves during the scan;
         # the keys they inject are only visible after flatten_mapping expands them.
         seen: set[object] = set()
-        for key_node, _ in node.value:
+        for key_node, value_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
+                # Also scan merge operands for duplicate keys before flatten_mapping
+                # expands them.  A merge operand can be a single mapping or a sequence
+                # of mappings; check each one independently.
+                operands = (
+                    value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
+                )
+                for operand in operands:
+                    if isinstance(operand, yaml.MappingNode):
+                        op_seen: set[object] = set()
+                        for op_key_node, _ in operand.value:
+                            op_key = self.construct_object(op_key_node, deep=deep)
+                            if op_key in op_seen:
+                                raise yaml.constructor.ConstructorError(
+                                    "while constructing a mapping",
+                                    operand.start_mark,
+                                    f"found duplicate key {op_key!r} in merge operand",
+                                    op_key_node.start_mark,
+                                )
+                            op_seen.add(op_key)
                 continue
             key = self.construct_object(key_node, deep=deep)
             if key in seen:

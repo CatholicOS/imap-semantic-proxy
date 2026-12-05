@@ -652,3 +652,56 @@ async def test_starttls_second_pipeline_check(ca: trustme.CA, tmp_path: Path) ->
     finally:
         await proxy.close()
         await up.stop()
+
+
+# -- synchronizing literal in _drain_command_rest (connection.py) ------------------------------
+
+
+async def test_login_sync_literal_in_continuation_closes_connection(
+    ca: trustme.CA, tmp_path: Path
+) -> None:
+    """A synchronizing literal inside a LOGIN continuation must close the connection.
+
+    When STARTTLS is required, the proxy refuses LOGIN and drains any non-synchronizing
+    literals already in flight.  If the continuation line itself announces a synchronizing
+    literal, the client is waiting for '+' that will never arrive.  The proxy must close
+    the connection instead of hanging.
+
+    Command sent::
+
+        a1 LOGIN user {4+}
+        pass {5}
+
+    The first literal {4+} is non-synchronizing (bytes arrive immediately).
+    The continuation announces {5} — a synchronizing literal — so the client will
+    stall waiting for '+'.  The proxy must close the connection cleanly.
+    """
+    up = CapUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path)
+    config = with_tls(make_config(up.port), cert, key, starttls=True)
+    proxy = await start_proxy(config, ServerTLS(cert, key))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+
+        # First line: LOGIN with a 4-byte non-synchronizing literal username.
+        # Continuation line: sync literal {5} for the password (client will stall
+        # waiting for '+' that the proxy will never send).
+        w.write(b"a1 LOGIN {4+}\r\nuser {5}\r\n")
+        await w.drain()
+
+        # Proxy should send a tagged NO/BAD then close the connection.
+        resp = await asyncio.wait_for(r.readline(), 2)
+        assert b"NO" in resp or b"BAD" in resp, f"Expected rejection, got {resp!r}"
+
+        # Connection must close — not hang waiting for literal bytes.
+        eof = await asyncio.wait_for(r.read(), 2)
+        assert eof == b"", "Proxy must close connection after sync literal in continuation"
+
+        # Nothing must have reached upstream.
+        assert up.received == []
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()

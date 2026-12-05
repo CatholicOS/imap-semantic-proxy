@@ -149,6 +149,32 @@ def test_duplicate_yaml_key_rejected(tmp_path: Path) -> None:
         load_config(p)
 
 
+def test_duplicate_key_in_merge_operand_rejected(tmp_path: Path) -> None:
+    """Duplicate keys inside a YAML inline merge operand must also be rejected.
+
+    The ``<<`` merge-key is skipped during the duplicate scan, but the mapping it
+    points to can itself contain repeated keys.  With a naive scan those inner
+    duplicates are invisible until ``flatten_mapping`` expands them, which silently
+    keeps only the last value.  A YAML like::
+
+        listen:
+          <<:
+            tls: {cert: /a.pem, key: /a.pem}
+            tls: {}
+
+    would clear TLS settings without raising an error.
+    """
+    p = tmp_path / "merge_dup.yaml"
+    p.write_text(
+        "listen:\n"
+        "  <<:\n"
+        "    tls: {cert: /a.pem, key: /a.pem}\n"
+        "    tls: {}\n"  # duplicate key inside the merge operand
+    )
+    with pytest.raises(ConfigError, match="invalid YAML"):
+        load_config(p)
+
+
 def test_non_finite_timeout_rejected() -> None:
     """Non-finite timeout values (inf, nan) must be rejected."""
     import math
