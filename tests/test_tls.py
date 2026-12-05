@@ -654,6 +654,55 @@ async def test_starttls_second_pipeline_check(ca: trustme.CA, tmp_path: Path) ->
         await up.stop()
 
 
+# -- STARTTLS after certificate reload (server.py / connection.py) ----------------------------
+
+
+async def test_starttls_after_reload_presents_new_certificate(
+    ca: trustme.CA, tmp_path: Path
+) -> None:
+    """A STARTTLS upgrade on a pre-reload session must present the new certificate.
+
+    Connection must not capture the SSLContext at accept time.  It must call the
+    ``starttls_context`` callable at upgrade time so a reloaded certificate is
+    presented even to sessions that were accepted before the reload.
+    """
+    up = CapUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path, "localhost")
+    tls = ServerTLS(cert, key)
+    config = with_tls(make_config(up.port), cert, key, starttls=True)
+    proxy = await start_proxy(config, tls)
+    ctx = client_context(ca)
+    try:
+        # Open a connection BEFORE reload — this is the session under test.
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+
+        # Open a second connection and upgrade it to record the OLD certificate serial.
+        r2, w2 = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r2.readline()
+        assert (await command(r2, w2, b"p1", b"STARTTLS"))[-1].startswith(b"p1 OK")
+        await w2.start_tls(ctx, server_hostname="localhost")
+        old_serial = w2.get_extra_info("ssl_object").getpeercert()["serialNumber"]
+        w2.close()
+
+        # Reload to a fresh certificate (overwrites the cert/key files in-place).
+        write_cert(ca, tmp_path, "localhost")
+        assert proxy.reload_tls()
+
+        # STARTTLS on the pre-reload plaintext session must present the NEW cert.
+        assert (await command(r, w, b"s1", b"STARTTLS"))[-1].startswith(b"s1 OK")
+        await w.start_tls(ctx, server_hostname="localhost")
+        new_serial = w.get_extra_info("ssl_object").getpeercert()["serialNumber"]
+        assert new_serial != old_serial, (
+            "STARTTLS after reload presented the old certificate (serial unchanged)"
+        )
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
 # -- synchronizing literal in _drain_command_rest (connection.py) ------------------------------
 
 
