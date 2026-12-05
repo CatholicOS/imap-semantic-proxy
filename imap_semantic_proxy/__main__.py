@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import sys
 from collections.abc import Sequence
 
 from imap_semantic_proxy.config import Config, ConfigError, load_config
+from imap_semantic_proxy.proxy.server import run
 
 logger = logging.getLogger("imap_semantic_proxy")
 
@@ -70,8 +72,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.check_config:
         logger.info("configuration OK: %s", args.config)
         return 0
-    logger.error("proxy server not implemented yet")
-    return 1
+    try:
+        asyncio.run(run(config))
+    except OSError as exc:
+        logger.error("cannot start proxy: %s", exc)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
