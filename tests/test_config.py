@@ -41,6 +41,7 @@ def test_url_trailing_slash_stripped() -> None:
         {"listen": {"tls": {"cert": "/a.pem"}}},
         {"upstream": {"host": ""}},
         {"semantic": {"url": "ftp://x"}},
+        {"semantic": {"url": "http://"}},
         {"semantic": {"timeout_s": 0}},
         {"semantic": {"limit": -1}},
         {"semantic": {"enabled": "yes"}},
@@ -58,11 +59,58 @@ def test_missing_file(tmp_path: Path) -> None:
         load_config(tmp_path / "nope.yaml")
 
 
+def test_invalid_utf8(tmp_path: Path) -> None:
+    p = tmp_path / "bad_utf8.yaml"
+    p.write_bytes(b"listen:\n  host: \xff\n")
+    with pytest.raises(ConfigError, match="not valid UTF-8"):
+        load_config(p)
+
+
 def test_invalid_yaml(tmp_path: Path) -> None:
     p = tmp_path / "c.yaml"
     p.write_text("listen: [unclosed\n")
     with pytest.raises(ConfigError, match="invalid YAML"):
         load_config(p)
+
+
+def test_yaml_error_does_not_leak_token(tmp_path: Path) -> None:
+    """YAML parse errors must not expose source content (e.g. token values)."""
+    secret = "super_secret_token_value_xyz"
+    p = tmp_path / "leaky.yaml"
+    p.write_text(f"semantic:\n  token: {secret}: bad_yaml\n")
+    with pytest.raises(ConfigError, match="invalid YAML") as exc_info:
+        load_config(p)
+    assert secret not in str(exc_info.value)
+
+
+def test_url_no_hostname_rejected() -> None:
+    with pytest.raises(ConfigError, match="hostname"):
+        parse_config({"semantic": {"url": "http://"}})
+
+
+def test_url_valid_authority_accepted() -> None:
+    config = parse_config({"semantic": {"url": "http://localhost:8095/"}})
+    assert config.semantic.url == "http://localhost:8095"
+
+
+def test_timeout_nan_rejected() -> None:
+    import math
+
+    with pytest.raises(ConfigError, match="positive number"):
+        parse_config({"semantic": {"timeout_s": math.nan}})
+
+
+def test_timeout_inf_rejected() -> None:
+    import math
+
+    with pytest.raises(ConfigError, match="positive number"):
+        parse_config({"semantic": {"timeout_s": math.inf}})
+
+
+def test_timeout_overflow_rejected() -> None:
+    # 10**400 is a valid Python int that overflows to float infinity.
+    with pytest.raises(ConfigError):
+        parse_config({"semantic": {"timeout_s": 10**400}})
 
 
 def test_main_check_config() -> None:

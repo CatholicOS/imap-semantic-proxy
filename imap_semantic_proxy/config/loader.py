@@ -6,10 +6,12 @@ can rely on typed, already-validated values. Unknown keys are rejected to catch 
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import yaml
 
@@ -147,12 +149,19 @@ def load_config(path: str | Path) -> Config:
     p = Path(path)
     try:
         text = p.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"config file {p} is not valid UTF-8: {exc}") from exc
     except OSError as exc:
         raise ConfigError(f"cannot read config file {p}: {exc}") from exc
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
-        raise ConfigError(f"invalid YAML in {p}: {exc}") from exc
+        # Report only the problem description and its position; never include source
+        # snippets or token values, which may contain secrets.
+        problem = getattr(exc, "problem", None) or "YAML parse error"
+        mark = getattr(exc, "problem_mark", None)
+        location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ConfigError(f"invalid YAML in {p}: {problem}{location}") from exc
     return parse_config(data if data is not None else {})
 
 
@@ -195,8 +204,15 @@ def parse_config(data: Any) -> Config:
     sem_raw = _mapping(root.get("semantic", {}), "semantic")
     _reject_unknown(sem_raw, {"url", "token", "timeout_s", "limit", "enabled"}, "semantic")
     url = _str(sem_raw.get("url", SemanticConfig.url), "semantic.url")
-    if not url.startswith(("http://", "https://")):
+    try:
+        _parsed = urlparse(url)
+        _ = _parsed.port  # accessing .port raises ValueError for an out-of-range port
+    except ValueError as exc:
+        raise ConfigError(f"semantic.url has an invalid port: {exc}") from exc
+    if _parsed.scheme not in ("http", "https"):
         raise ConfigError("semantic.url must start with http:// or https://")
+    if not _parsed.hostname:
+        raise ConfigError("semantic.url must have a valid hostname")
     semantic = SemanticConfig(
         url=url.rstrip("/"),
         token=_str(sem_raw.get("token", SemanticConfig.token), "semantic.token", allow_empty=True),
@@ -270,9 +286,17 @@ def _port(value: Any, name: str) -> int:
 
 
 def _positive(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+    """Return *value* as a positive finite float, or raise ``ConfigError``."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
         raise ConfigError(f"{name} must be a positive number")
-    return float(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ConfigError(f"{name} must be a positive number")
+    if value <= 0:
+        raise ConfigError(f"{name} must be a positive number")
+    try:
+        return float(value)
+    except OverflowError:
+        raise ConfigError(f"{name} value is too large to represent as a timeout") from None
 
 
 def _positive_int(value: Any, name: str) -> int:
