@@ -161,7 +161,8 @@ class _NoDuplicateLoader(yaml.SafeLoader):
     same key, which would otherwise be mistaken for a duplicate when that anchored mapping is
     merged again elsewhere.  Every mapping in the graph is checked exactly once, including
     inline and aliased merge operands and mappings nested inside them; merge keys themselves
-    are never constructed (they have no constructor of their own) and do not count as keys.
+    are never constructed (they have no constructor of their own) and do not count as keys,
+    but a mapping may hold only one of them.
     """
 
     def construct_document(self, node: yaml.Node) -> Any:
@@ -181,9 +182,20 @@ class _NoDuplicateLoader(yaml.SafeLoader):
                 stack.extend(node.value)
             elif isinstance(node, yaml.MappingNode):
                 seen: set[object] = set()
+                merged = False
                 for key_node, value_node in node.value:
                     stack.append(value_node)
                     if key_node.tag == _MERGE_TAG:
+                        # One merge key may take a sequence of operands; a second one in the
+                        # same mapping would silently override what the first merged.
+                        if merged:
+                            raise yaml.constructor.ConstructorError(
+                                "while constructing a mapping",
+                                node.start_mark,
+                                "found duplicate merge key '<<'",
+                                key_node.start_mark,
+                            )
+                        merged = True
                         continue
                     stack.append(key_node)
                     if not isinstance(key_node, yaml.ScalarNode):

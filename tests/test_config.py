@@ -183,6 +183,22 @@ def test_duplicate_key_in_nested_merge_operand_rejected(tmp_path: Path) -> None:
         load_config(p)
 
 
+def test_repeated_merge_key_rejected(tmp_path: Path) -> None:
+    """Two ``<<`` entries in one mapping are a duplicate key, like any other.
+
+    Otherwise a second merge could silently replace a merged ``tls`` block (with a
+    certificate and key) by an empty one, which the schema accepts as a plain listener.
+    """
+    p = tmp_path / "repeated_merge.yaml"
+    p.write_text(
+        "listen:\n"
+        "  <<: {tls: {cert: /a.pem, key: /a.pem}}\n"
+        "  <<: {tls: {}}\n"  # second merge key in the same mapping
+    )
+    with pytest.raises(ConfigError, match="duplicate merge key"):
+        load_config(p)
+
+
 @pytest.mark.parametrize(
     "text",
     [
