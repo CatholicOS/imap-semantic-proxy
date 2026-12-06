@@ -268,7 +268,9 @@ async def test_fallback_waits_for_timed_out_lookup(
             return
 
         async def later() -> None:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(
+                0.45
+            )  # after the lookup times out (0.3 s), within the bound (0.6 s)
             await original(self, tag, args, uid)
             await self.w.drain()
 
@@ -277,7 +279,7 @@ async def test_fallback_waits_for_timed_out_lookup(
     tasks: set[asyncio.Task[None]] = set()
     monkeypatch.setattr(_Session, "cmd_search", slow_lookup)
     proxy = await start_proxy(
-        make_config(fake.port, connection_timeout_s=0.2), semantic=api.client()
+        make_config(fake.port, connection_timeout_s=0.3), semantic=api.client()
     )
     try:
         api.results = hits(("INBOX", 2))
@@ -326,3 +328,42 @@ async def test_semantic_search_with_reused_tag_falls_back(
     assert resp[-1] == b"x OK Search completed.\r\n"
     assert api.requests == []
     await c.close()
+
+
+async def test_other_search_keys_filter_semantic_hits(
+    fake: FakeImapServer, api: MockApi, proxy: ProxyServer
+) -> None:
+    c = await session(proxy)
+    await c.command("d1", "UID STORE 2 +FLAGS (\\Deleted)")
+    api.results = hits(("INBOX", 2), ("INBOX", 4))
+    resp = await c.command("a1", 'UID SEARCH UNDELETED TEXT "~labour"')
+    assert resp == [b"* SEARCH 4\r\n", b"a1 OK SEARCH completed (semantic)\r\n"]
+    assert search_commands(fake)[-1] == b"UID SEARCH UID 2,4 UNDELETED\r\n"
+    await c.close()
+
+
+async def test_lookup_never_answered_closes_session(
+    fake: FakeImapServer, api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = _Session.cmd_search
+
+    async def no_answer(self: _Session, tag: str, args: list, uid: bool) -> None:
+        if not tag.startswith("isp"):
+            await original(self, tag, args, uid)
+
+    monkeypatch.setattr(_Session, "cmd_search", no_answer)
+    proxy = await start_proxy(
+        make_config(fake.port, connection_timeout_s=0.2), semantic=api.client()
+    )
+    try:
+        api.results = hits(("INBOX", 2))
+        c = await session(proxy)
+        await c.send(b'a1 UID SEARCH TEXT "~labour"\r\n')
+        assert await c.read_response() == b"* BYE Upstream server not responding\r\n"
+        with pytest.raises(ConnectionError):
+            await c.read_response()
+        # The fallback was never sent: its results could not have been told apart.
+        assert all(b"labour" not in cmd for cmd in search_commands(fake))
+        await c.close()
+    finally:
+        await proxy.close()

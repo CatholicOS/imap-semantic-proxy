@@ -459,15 +459,23 @@ class Connection:
         )
         if not uids:
             return []
-        return await self._resolve(uids, uid_mode=search.uid_mode)
+        return await self._resolve(uids, search)
 
-    async def _resolve(self, uids: list[int], *, uid_mode: bool) -> list[int] | None:
+    async def _resolve(self, uids: list[int], search: SemanticSearch) -> list[int] | None:
         """Have Dovecot map candidate UIDs to the client's answer (see module docstring)."""
         assert self.upstream is not None
         tag = f"isp{self.id}.{next(self._internal_ids)}"
         internal = _InternalCommand(tag, asyncio.get_running_loop().create_future())
         self._internal = internal
-        self.upstream.writer.write(build_resolve_command(tag, uids, uid_mode=uid_mode))
+        self.upstream.writer.write(
+            build_resolve_command(
+                tag,
+                uids,
+                uid_mode=search.uid_mode,
+                charset=search.charset,
+                filters=search.filters,
+            )
+        )
         await self.upstream.writer.drain()
         try:
             # shield: on timeout the command stays registered so its late reply is still
@@ -499,11 +507,21 @@ class Connection:
         Every command sent this way is a SEARCH. While one of the proxy's own lookups is still
         outstanding (it timed out but Dovecot has not answered), its ``* SEARCH`` responses
         cannot be told apart from this command's, so the command waits for it to complete.
+        If it still does not complete, responses can no longer be matched to commands, and
+        the session ends.
         """
         assert self.upstream is not None
         internal = self._internal
         if internal is not None:
-            await asyncio.shield(internal.done)
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(internal.done), self.config.proxy.connection_timeout_s
+                )
+            except TimeoutError:
+                logger.warning("conn=%d upstream never answered the UID lookup; closing", self.id)
+                async with self._client_lock:
+                    await self._send_bye(b"* BYE Upstream server not responding\r\n")
+                raise _ClosedError from None
         self._expect(tag)
         self.state.on_untracked(tag)
         self.upstream.writer.write(data)

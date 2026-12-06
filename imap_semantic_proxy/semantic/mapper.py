@@ -97,13 +97,22 @@ def format_sequence_set(numbers: Iterable[int]) -> bytes:
     return ",".join(parts).encode("ascii")
 
 
-def build_resolve_command(tag: str, uids: Iterable[int], *, uid_mode: bool) -> bytes:
+def build_resolve_command(
+    tag: str,
+    uids: Iterable[int],
+    *,
+    uid_mode: bool,
+    charset: bytes = b"",
+    filters: bytes = b"",
+) -> bytes:
     """Build the command that turns candidate UIDs into the client's answer.
 
     Args:
         tag: The proxy-internal tag to use.
         uids: Candidate UIDs (must be non-empty).
         uid_mode: ``True`` to get UIDs back (``UID SEARCH``), ``False`` for sequence numbers.
+        charset: The client's ``CHARSET`` argument in wire form, used with ``filters``.
+        filters: Further search criteria in wire form that matches must also satisfy.
 
     Returns:
         The complete command line including CRLF.
@@ -115,7 +124,9 @@ def build_resolve_command(tag: str, uids: Iterable[int], *, uid_mode: bool) -> b
     if not uid_set:
         raise ValueError("no UIDs to resolve")
     verb = b"UID SEARCH" if uid_mode else b"SEARCH"
-    return tag.encode("ascii") + b" " + verb + b" UID " + uid_set + b"\r\n"
+    options = b" CHARSET " + charset if charset and filters else b""
+    rest = b" " + filters if filters else b""
+    return tag.encode("ascii") + b" " + verb + options + b" UID " + uid_set + rest + b"\r\n"
 
 
 _SEARCH_RE = re.compile(rb"^\* SEARCH((?: \d+)*)(?: \(MODSEQ \d+\))?\s*\Z", re.I)

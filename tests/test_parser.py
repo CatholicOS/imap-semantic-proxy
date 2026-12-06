@@ -152,6 +152,7 @@ def test_semantic_multi_field_or_nested() -> None:
     assert result.fallback == (
         b'a5 UID SEARCH UNDELETED OR OR (SUBJECT "x y") (FROM "x y") (BODY "x y")\r\n'
     )
+    assert result.filters == b"UNDELETED"
 
 
 @pytest.mark.parametrize(
@@ -359,3 +360,38 @@ async def test_read_command_ignores_brace_inside_atom() -> None:
 
 async def _noop() -> None:
     return None
+
+
+def test_other_criteria_become_filters() -> None:
+    data = b'a1 UID SEARCH CHARSET UTF-8 UNSEEN SINCE 1-Jan-2026 TEXT "~x" NOT FROM "bob"\r\n'
+    result = classify_search(data)
+    assert isinstance(result, SemanticSearch)
+    assert result.query == "x"
+    assert result.charset == b"UTF-8"
+    assert result.filters == b'UNSEEN SINCE 1-Jan-2026 NOT FROM "bob"'
+    result = classify_search(b'a1 SEARCH (TEXT "~x")\r\n')
+    assert isinstance(result, SemanticSearch)
+    assert (result.charset, result.filters) == (b"", b"")
+
+
+@pytest.mark.parametrize(
+    ("data", "fallback"),
+    [
+        # The trigger negated, ORed with an ordinary key, or ANDed in a group with one.
+        (b'a1 SEARCH NOT TEXT "~x"\r\n', b'a1 SEARCH NOT TEXT "x"\r\n'),
+        (b'a1 SEARCH OR TEXT "~x" FROM bob\r\n', b'a1 SEARCH OR TEXT "x" FROM bob\r\n'),
+        (b'a1 SEARCH (SEEN TEXT "~x")\r\n', b'a1 SEARCH (SEEN TEXT "x")\r\n'),
+        # Two separate semantic criteria.
+        (b"a1 SEARCH SUBJECT ~x BODY ~y\r\n", b"a1 SEARCH SUBJECT x BODY y\r\n"),
+        # A key whose operands are unknown could filter anything.
+        (b'a1 SEARCH TEXT "~x" X-GM-RAW y\r\n', b'a1 SEARCH TEXT "x" X-GM-RAW y\r\n'),
+        (b'a1 SEARCH TEXT "~x" SINCE\r\n', b'a1 SEARCH TEXT "x" SINCE\r\n'),
+    ],
+)
+def test_trigger_that_cannot_be_split_off_uses_keywords(data: bytes, fallback: bytes) -> None:
+    assert classify_search(data) == PassThrough(fallback)
+
+
+def test_deep_operator_chain_uses_keywords() -> None:
+    data = b"a1 SEARCH " + b"NOT " * 100 + b"SEEN TEXT ~x\r\n"
+    assert classify_search(data) == PassThrough(data.replace(b"~", b""))

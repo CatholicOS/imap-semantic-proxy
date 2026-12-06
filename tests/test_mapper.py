@@ -77,6 +77,14 @@ def test_build_resolve_command() -> None:
     assert build_resolve_command("P2", [4], uid_mode=False) == b"P2 SEARCH UID 4\r\n"
     with pytest.raises(ValueError):
         build_resolve_command("P3", [], uid_mode=True)
+    assert (
+        build_resolve_command("P4", [4], uid_mode=True, charset=b"UTF-8", filters=b"UNSEEN")
+        == b"P4 UID SEARCH CHARSET UTF-8 UID 4 UNSEEN\r\n"
+    )
+    # CHARSET only matters for filters.
+    assert build_resolve_command("P5", [4], uid_mode=True, charset=b"UTF-8") == (
+        b"P5 UID SEARCH UID 4\r\n"
+    )
 
 
 @pytest.mark.parametrize(
