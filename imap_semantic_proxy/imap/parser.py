@@ -23,7 +23,7 @@ import re
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 
-from imap_semantic_proxy.imap.framing import literal_at_end, read_line
+from imap_semantic_proxy.imap.framing import LineTooLongError, literal_at_end, read_line
 
 __all__ = [
     "Atom",
@@ -260,6 +260,8 @@ def parse_command(data: bytes) -> Command:
     tokens = tokenize(data)
     if len(tokens) < 2 or not isinstance(tokens[0], Atom) or not isinstance(tokens[1], Atom):
         raise ParseError("missing tag or command name")
+    if not (tokens[0].value.isascii() and tokens[1].value.isascii()):
+        raise ParseError("non-ASCII tag or command name")
     tag = tokens[0].value.decode("ascii", "replace")
     name = tokens[1].value.decode("ascii", "replace").upper()
     args = tokens[2:]
@@ -470,7 +472,8 @@ async def read_command(
     Raises:
         CommandTooLargeError: If the command would exceed ``max_size``. No continuation is sent
             for the oversized literal.
-        asyncio.IncompleteReadError: If the stream ends mid-command.
+        asyncio.IncompleteReadError: If the stream ends mid-command, including partway through
+            a line.
     """
     buf = bytearray(first_line)
     line = first_line
@@ -480,8 +483,11 @@ async def read_command(
         if literal.synchronizing:
             await on_continuation()
         buf += await reader.readexactly(literal.size)
-        line = await read_line(reader, max_size - len(buf))
-        if not line:
-            raise asyncio.IncompleteReadError(bytes(buf), None)
+        try:
+            line = await read_line(reader, max_size - len(buf))
+        except LineTooLongError:
+            raise CommandTooLargeError(f"command exceeds {max_size} bytes") from None
         buf += line
+        if not line.endswith(b"\n"):
+            raise asyncio.IncompleteReadError(bytes(buf), None)
     return bytes(buf)

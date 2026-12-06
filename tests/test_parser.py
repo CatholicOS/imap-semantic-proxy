@@ -239,5 +239,25 @@ async def test_read_command_eof() -> None:
         await read_command(reader_with(b"abc"), b"a SEARCH TEXT {5}\r\n", on_continuation=_noop)
 
 
+async def test_read_command_eof_mid_line() -> None:
+    with pytest.raises(asyncio.IncompleteReadError):
+        await read_command(
+            reader_with(b"abcde SEEN"), b"a SEARCH TEXT {5}\r\n", on_continuation=_noop
+        )
+
+
+async def test_read_command_line_after_literal_too_large() -> None:
+    r = reader_with(b"abcde" + b"x" * 2000 + b"\r\n")
+    with pytest.raises(CommandTooLargeError):
+        await read_command(r, b"a SEARCH TEXT {5}\r\n", on_continuation=_noop, max_size=1000)
+
+
+def test_non_ascii_tag_passes_through() -> None:
+    data = b'\xc3\xa9 SEARCH TEXT "~x"\r\n'
+    with pytest.raises(ParseError):
+        parse_command(data)
+    assert classify_search(data) == PassThrough(data)
+
+
 async def _noop() -> None:
     return None
