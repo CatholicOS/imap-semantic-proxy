@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from imap_semantic_proxy.config import Config
 from imap_semantic_proxy.imap.capability import CapabilityPolicy, rewrite_capabilities
 from imap_semantic_proxy.imap.framing import command_head, literal_at_end, read_line
+from imap_semantic_proxy.imap.parser import ParseError, parse_command
+from imap_semantic_proxy.imap.state import TRACKED_COMMANDS, SessionState
 from imap_semantic_proxy.proxy.tls import upgrade_to_tls
 
 __all__ = ["Connection", "Endpoint"]
@@ -29,6 +31,8 @@ logger = logging.getLogger(__name__)
 _CHUNK_SIZE = 64 * 1024
 _CLOSE_TIMEOUT_S = 5.0
 _MAX_CLIENT_LINE = 1024 * 1024
+_MAX_CAPTURE = 64 * 1024  # largest tracked command (LOGIN, SELECT, ...) kept for parsing
+_CONTINUATION_COMMANDS = frozenset({"AUTHENTICATE", "IDLE"})
 _ids = itertools.count(1)
 
 # Status responses whose free-form text may legally contain ``{N}`` but that cannot
@@ -87,6 +91,7 @@ class Connection:
         upstream: The upstream side, once connected.
         config: The proxy configuration.
         client_tls: Whether the client side is currently encrypted.
+        state: IMAP session state observed from the relayed traffic.
     """
 
     id: int
@@ -94,6 +99,7 @@ class Connection:
     upstream: Endpoint | None
     config: Config
     client_tls: bool
+    state: SessionState
 
     def __init__(
         self,
@@ -126,16 +132,15 @@ class Connection:
         self._activity = _Activity(idle_s=config.proxy.idle_timeout_s)
         self._client_lock = asyncio.Lock()
         self._closed = False
-        # Synchronizing-literal coordination: _forward_command sets this event before
-        # waiting for an upstream '+' continuation; _forward_response signals it.
-        self._sync_literal_event: asyncio.Event | None = None
-        self._sync_literal_accepted: bool = False
-        # Tag of the command currently waiting for a synchronizing literal.  Only a
-        # tagged response whose tag matches this should trigger rejection; unrelated
-        # completions and untagged responses must be forwarded normally.
-        self._sync_literal_tag: str | None = None
         # Whether a response from upstream has been only partly forwarded to the client.
         self._response_open = False
+        self.state = SessionState()
+        # Tag of an AUTHENTICATE/IDLE in progress: client lines are data until it completes.
+        self._continuation: tuple[str, str] | None = None
+        # Set once Dovecot sends "+" for that command: only then are client lines data.
+        self._continuation_active = False
+        # Pending answer to a synchronizing literal: True for "+", False if the command ended.
+        self._literal_wait: tuple[str, asyncio.Future[bool]] | None = None
 
     @property
     def peer(self) -> str:
@@ -177,6 +182,7 @@ class Connection:
         except Exception:
             logger.exception("conn=%d unexpected error", self.id)
         finally:
+            self.state.on_disconnect()
             await self.close()
             logger.info(
                 "conn=%d closed (client->upstream %d bytes, upstream->client %d bytes)",
@@ -257,6 +263,9 @@ class Connection:
         try:
             while line := await self._read_client_line():
                 self._count_in(line)
+                if self._continuation is not None and self._continuation_active:
+                    await self._forward_continuation(line)
+                    continue
                 head = command_head(line)
                 if head is not None:
                     if await self._intercept(*head, line):
@@ -268,7 +277,7 @@ class Connection:
                         self.client.writer.write(b"* BAD [PRIVACYREQUIRED] Use STARTTLS first\r\n")
                         await self.client.writer.drain()
                     continue
-                await self._forward_command(line)
+                await self._forward_command(line, head)
         except (ConnectionError, ssl.SSLError, OSError, asyncio.IncompleteReadError) as exc:
             logger.debug("conn=%d client stream ended: %r", self.id, exc)
         except _ClosedError:
@@ -335,42 +344,86 @@ class Connection:
                 raise _ClosedError
             await self._drain_literal(lit.size)
 
-    async def _forward_command(self, line: bytes) -> None:
-        """Forward one line and any literal data it announces, unchanged."""
+    async def _forward_continuation(self, line: bytes) -> None:
+        """Forward a client line sent inside AUTHENTICATE or IDLE (SASL data, ``DONE``)."""
+        assert self.upstream is not None and self._continuation is not None
+        if self._continuation[1] == "AUTHENTICATE":
+            self.state.on_auth_continuation(line)
+        elif line.rstrip(b"\r\n").upper() == b"DONE":
+            # IDLE ends here; what follows is commands again. The tag stays outstanding
+            # in the session state until its completion arrives.
+            self._end_continuation()
+        self.upstream.writer.write(line)
+        await self.upstream.writer.drain()
+
+    async def _forward_command(self, line: bytes, head: tuple[str, str] | None) -> None:
+        """Forward one command, with any literal data it carries, unchanged.
+
+        Tracked commands are parsed and fed to the session state before their final byte is
+        sent, so the state is up to date before Dovecot's response can arrive. For a
+        synchronizing literal, the relay waits for Dovecot's answer. On ``+`` the literal
+        follows. A tagged response means Dovecot refused the command, and the client will not
+        send the literal.
+        """
         assert self.upstream is not None
         upstream = self.upstream.writer
-        # The tag is on the command's first line only: a continuation line after a literal
-        # (such as `` {N}`` after a mailbox literal) has no command head of its own.
-        head = command_head(line)
-        tag = head[0] if head is not None else None
+        tag, name = head if head is not None else (None, None)
+        capture = bytearray() if name in TRACKED_COMMANDS else None
+        if tag is not None and name is not None:
+            # Claim the tag before any of the command reaches Dovecot.
+            if capture is None:
+                self.state.on_untracked(tag)
+            else:
+                self.state.on_unparsed(tag, name)
+        if tag is not None and name in _CONTINUATION_COMMANDS:
+            self._continuation = (tag, name)
+            self._continuation_active = False
         while True:
-            upstream.write(line)
             literal = literal_at_end(line)
-            if literal is None:
-                await upstream.drain()
-                return
+            if capture is not None:
+                capture += line
+                if literal is None:
+                    self._track(capture)
+            wait = None
+            if literal is not None and literal.synchronizing and tag is not None:
+                wait = asyncio.get_running_loop().create_future()
+                self._literal_wait = (tag, wait)
+            upstream.write(line)
             await upstream.drain()
-            if literal.synchronizing:
-                # Arm the continuation rendezvous.  _forward_response will signal it when
-                # upstream sends '+' (accepted) or the matching tagged response (rejected).
-                # Store the command tag so unrelated upstream responses are forwarded
-                # normally without releasing the wait.
-                event = asyncio.Event()
-                self._sync_literal_tag = tag
-                self._sync_literal_event = event
-                self._sync_literal_accepted = False
-                await event.wait()
-                self._sync_literal_event = None
-                self._sync_literal_tag = None
-                if not self._sync_literal_accepted:
-                    # Upstream rejected the command before requesting the literal bytes;
-                    # the client will not send them, so return to command parsing.
+            if literal is None:
+                return
+            if wait is not None:
+                try:
+                    accepted = await wait
+                finally:
+                    self._literal_wait = None
+                if not accepted:
                     return
-            await self._copy(self.client.reader, upstream, literal.size, inbound=True)
+            if capture is not None and len(capture) + literal.size <= _MAX_CAPTURE:
+                remaining = literal.size
+                while remaining:
+                    data = await self.client.reader.read(min(remaining, _CHUNK_SIZE))
+                    if not data:
+                        raise asyncio.IncompleteReadError(bytes(capture), remaining)
+                    remaining -= len(data)
+                    self._count_in(data)
+                    capture += data
+                    upstream.write(data)
+            else:
+                # Too large to parse: the command stays recorded with unknown details.
+                capture = None
+                await self._copy(self.client.reader, upstream, literal.size, inbound=True)
             line = await self._read_client_line()
             if not line:
                 raise _ClosedError
             self._count_in(line)
+
+    def _track(self, data: bytearray) -> None:
+        try:
+            self.state.on_command(parse_command(bytes(data)))
+        except ParseError as exc:
+            # The command stays recorded with unknown details (see _forward_command).
+            logger.debug("conn=%d cannot parse tracked command: %s", self.id, exc)
 
     async def _starttls(self, tag: str) -> None:
         if self.client_tls or self._starttls_context is None:
@@ -426,6 +479,7 @@ class Connection:
             line = greeting
             while line:
                 self._count_out(line)
+                self._observe_response(line)
                 async with self._client_lock:
                     # Stays set if forwarding is interrupted part-way through the response.
                     self._response_open = True
@@ -435,48 +489,28 @@ class Connection:
         except (ConnectionError, ssl.SSLError, OSError, asyncio.IncompleteReadError) as exc:
             logger.debug("conn=%d upstream stream ended: %r", self.id, exc)
 
+    def _observe_response(self, line: bytes) -> None:
+        """Update session and framing state from a response before the client sees it."""
+        tag = self.state.on_response(line)
+        wait = self._literal_wait
+        if line.startswith(b"+"):
+            if wait is not None and not wait[1].done():
+                wait[1].set_result(True)
+            elif self._continuation is not None:
+                self._continuation_active = True
+        elif tag is not None:
+            if self._continuation is not None and self._continuation[0] == tag:
+                self._end_continuation()
+            if wait is not None and wait[0] == tag and not wait[1].done():
+                wait[1].set_result(False)
+
+    def _end_continuation(self) -> None:
+        self._continuation = None
+        self._continuation_active = False
+
     async def _forward_response(self, reader: asyncio.StreamReader, line: bytes) -> None:
         """Forward one response, including literals, while holding the client lock."""
         client = self.client.writer
-        # If a synchronizing-literal wait is active, intercept '+' continuations and
-        # command-completion responses so _forward_command can decide whether to copy.
-        if self._sync_literal_event is not None:
-            if line.startswith(b"+"):
-                # Server granted the literal: forward the continuation and unblock the sender.
-                client.write(line)
-                await client.drain()
-                self._sync_literal_accepted = True
-                self._sync_literal_event.set()
-                return
-            # Check whether this response ends the pending command.  Only a tagged response
-            # whose tag matches the waiting command's tag should trigger rejection; untagged
-            # responses and responses for other pipelined commands must be forwarded normally
-            # without releasing the wait (the literal wait continues).
-            pending_tag = self._sync_literal_tag
-            is_rejection = False
-            if pending_tag is None:
-                # No tag was recorded (should not happen in practice); treat any non-'+' as
-                # rejection to preserve the previous behaviour.
-                is_rejection = True
-            elif not line.startswith(b"*"):
-                # Tagged response: check if the tag matches the pending command.
-                resp_tag_end = line.find(b" ")
-                resp_tag = (
-                    line[:resp_tag_end].decode("ascii", errors="replace")
-                    if resp_tag_end > 0
-                    else ""
-                )
-                if resp_tag == pending_tag:
-                    is_rejection = True
-            if is_rejection:
-                # Upstream rejected the pending command; forward the rejection and unblock.
-                client.write(rewrite_capabilities(line, self._capability_policy()))
-                await client.drain()
-                self._sync_literal_accepted = False
-                self._sync_literal_event.set()
-                return
-            # Unrelated response (different tag or untagged): forward it normally and keep
-            # the synchronizing-literal wait armed.
         await self._write_long(client, rewrite_capabilities(line, self._capability_policy()))
         # Status responses (* OK/NO/BAD/BYE/PREAUTH and tagged OK/NO/BAD) and "+"
         # continuation requests cannot carry literals; skip literal detection to avoid
