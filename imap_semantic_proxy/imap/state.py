@@ -148,6 +148,27 @@ class SessionState:
             self._selecting = pending
         self._pending[command.tag] = pending
 
+    def on_unparsed(self, tag: str, name: str) -> None:
+        """Record a tracked command whose arguments the proxy could not read.
+
+        This happens when the command is malformed or too large to capture. Dovecot may
+        still accept it, so its effect is applied with the details unknown: a successful
+        ``SELECT`` / ``EXAMINE`` leaves no known mailbox selected, and a successful ``LOGIN``
+        / ``AUTHENTICATE`` leaves no known user. Semantic searches then fall back.
+
+        Args:
+            tag: The command's tag.
+            name: The upper-cased command name, one of :data:`TRACKED_COMMANDS`.
+        """
+        if not self._claim_tag(tag):
+            return
+        pending = _Pending(kind=name)
+        if name == "AUTHENTICATE":
+            self._authenticating = pending
+        elif name in ("SELECT", "EXAMINE"):
+            self._selecting = pending
+        self._pending[tag] = pending
+
     def on_untracked(self, tag: str) -> None:
         """Record the tag of a forwarded command that does not affect session state.
 
@@ -213,11 +234,9 @@ class SessionState:
             if line[2:6].upper() == b"BYE ":
                 self.phase = Phase.LOGOUT
             return
-        target = (
-            self._selecting.mailbox
-            if self._selecting is not None and self._selecting.mailbox is not None
-            else self.selected
-        )
+        # While a SELECT is pending, its responses describe the new mailbox, which is
+        # unknown (None) if the command could not be parsed.
+        target = self._selecting.mailbox if self._selecting is not None else self.selected
         if m := _EXISTS_RE.match(line):
             if target is not None:
                 target.exists = int(m.group(1))
@@ -250,10 +269,10 @@ class SessionState:
                 self.user = sasl_user(pending.mechanism or "", pending.sasl_responses)
             logger.debug("authenticated as %s", self.user)
         elif kind in ("SELECT", "EXAMINE"):
-            if ok and pending.mailbox is not None:
-                if _READ_ONLY_RE.match(line):
+            if ok:
+                if pending.mailbox is not None and _READ_ONLY_RE.match(line):
                     pending.mailbox.read_only = True
-                self.selected = pending.mailbox
+                self.selected = pending.mailbox  # None if the name could not be read
                 self.phase = Phase.SELECTED
                 logger.debug("selected %s", self.selected)
             elif status == "NO":

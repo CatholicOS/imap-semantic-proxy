@@ -372,7 +372,7 @@ class Connection:
             if capture is not None:
                 capture += line
                 if literal is None:
-                    self._track(tag, capture)
+                    self._track(tag, name, capture)
             wait = None
             if literal is not None and literal.synchronizing and tag is not None:
                 wait = asyncio.get_running_loop().create_future()
@@ -394,6 +394,9 @@ class Connection:
                 capture += data
                 upstream.write(data)
             else:
+                if capture is not None and tag is not None and name is not None:
+                    # Too large to parse: record the command with unknown details.
+                    self.state.on_unparsed(tag, name)
                 capture = None
                 await self._copy(self.client.reader, upstream, literal.size, inbound=True)
             line = await self._read_client_line()
@@ -401,13 +404,13 @@ class Connection:
                 raise _ClosedError
             self._count_in(line)
 
-    def _track(self, tag: str | None, data: bytearray) -> None:
+    def _track(self, tag: str | None, name: str | None, data: bytearray) -> None:
         try:
             self.state.on_command(parse_command(bytes(data)))
         except ParseError as exc:
             logger.debug("conn=%d cannot parse tracked command: %s", self.id, exc)
-            if tag is not None:
-                self.state.on_untracked(tag)
+            if tag is not None and name is not None:
+                self.state.on_unparsed(tag, name)
 
     async def _starttls(self, tag: str) -> None:
         if self.client_tls or self._starttls_context is None:

@@ -18,7 +18,7 @@ from imap_semantic_proxy.imap.state import (
 from imap_semantic_proxy.proxy.connection import Connection
 from imap_semantic_proxy.proxy.server import ProxyServer
 from imap_semantic_proxy.proxy.tls import ServerTLS
-from tests.fake_imap import FakeImapServer, make_message
+from tests.fake_imap import FakeImapServer, Mailbox, make_message
 from tests.helpers import client_context, make_config, start_proxy, write_cert
 from tests.imap_client import ImapClient
 
@@ -294,6 +294,43 @@ async def test_pipelined_tag_reuse_through_proxy(proxy: ProxyServer, ca: trustme
     await c.until_tagged("x")
     assert conn.state.desynchronized
     assert conn.state.user is None
+    await c.close()
+
+
+def test_unparsed_select_clears_known_mailbox() -> None:
+    s = SessionState()
+    feed(s, b"a1 LOGIN alice secret\r\n", b"a1 OK done\r\n")
+    feed(s, b"a2 SELECT INBOX\r\n", b"* 3 EXISTS\r\n", b"a2 OK [READ-WRITE] done\r\n")
+    assert s.selected is not None
+    s.on_unparsed("a3", "SELECT")
+    s.on_response(b"* 7 EXISTS\r\n")
+    assert s.selected is not None and s.selected.exists == 3  # not the new mailbox's count
+    s.on_response(b"a3 OK [READ-WRITE] done\r\n")
+    assert s.selected is None
+    assert s.phase is Phase.SELECTED
+
+
+def test_unparsed_login_leaves_user_unknown() -> None:
+    s = SessionState()
+    s.on_unparsed("a1", "LOGIN")
+    s.on_response(b"a1 OK done\r\n")
+    assert s.authenticated
+    assert s.user is None
+
+
+async def test_oversized_select_is_not_ignored(
+    fake: FakeImapServer, proxy: ProxyServer, ca: trustme.CA
+) -> None:
+    huge = "x" * 70_000  # too large for the proxy to capture and parse
+    fake.mailboxes[huge] = Mailbox(uidvalidity=7)
+    c, conn = await connect(proxy, ca)
+    await c.command("a1", "LOGIN alice@example.com secret")
+    await c.command("a2", "SELECT INBOX")
+    assert conn.state.selected is not None
+    resp = await c.command_with_literal("a3", b"SELECT", huge.encode())
+    assert resp[-1].startswith(b"a3 OK")
+    # Dovecot switched mailboxes; the proxy must not keep reporting INBOX.
+    assert conn.state.selected is None
     await c.close()
 
 
