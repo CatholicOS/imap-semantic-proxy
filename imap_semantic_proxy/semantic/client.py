@@ -190,7 +190,9 @@ def _parse_result(item: Any) -> SemanticResult | None:
     if isinstance(score, bool) or not isinstance(score, int | float) or not math.isfinite(score):
         return None
     if uidvalidity is not None and (
-        isinstance(uidvalidity, bool) or not isinstance(uidvalidity, int)
+        isinstance(uidvalidity, bool)
+        or not isinstance(uidvalidity, int)
+        or not 0 < uidvalidity < 2**32  # nz-number (RFC 3501 section 9)
     ):
         return None
     return SemanticResult(folder=folder, uid=uid, score=float(score), uidvalidity=uidvalidity)
