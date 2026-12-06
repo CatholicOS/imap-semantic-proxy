@@ -378,7 +378,10 @@ async def test_upstream_connected_during_close_is_closed() -> None:
     async def handler(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
         w.write(b"* OK fake ready\r\n")
         await w.drain()
-        await r.read()
+        # The proxy closes this socket with the greeting unread, which may arrive as a reset
+        # rather than an EOF; either way the socket was closed.
+        with contextlib.suppress(ConnectionResetError):
+            await r.read()
         upstream_eof.set()
 
     up = Upstream(handler)
