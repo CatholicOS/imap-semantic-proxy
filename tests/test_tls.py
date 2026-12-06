@@ -930,3 +930,62 @@ async def test_preauth_greeting_forwarded_over_implicit_tls(ca: trustme.CA, tmp_
     finally:
         await proxy.close()
         await up.stop()
+
+
+# -- several synchronizing literals in one command (connection.py) ----------------------------
+
+
+async def test_untagged_response_before_second_literal_grant_is_not_a_rejection() -> None:
+    """The waiting command's tag comes from its first line, not from a continuation line.
+
+    ``a1 APPEND {5}`` sends the mailbox as a literal, so the next line (`` {N}``) has no
+    command head. An untagged response before the second ``+`` must not be taken as the
+    rejection of ``a1``; otherwise the message data is parsed as command lines.
+    """
+    message = b"x" * (2 * 1024 * 1024)  # no newline: longer than the command-line limit
+
+    class TwoLiteralUpstream(Upstream):
+        def __init__(self) -> None:
+            super().__init__(self.handler_impl)
+            self.received: list[bytes] = []
+
+        async def handler_impl(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            w.write(b"* OK ready\r\n")
+            await w.drain()
+            assert await r.readline() == b"a1 APPEND {5}\r\n"
+            w.write(b"+ go\r\n")
+            await w.drain()
+            self.received.append(await r.readexactly(5))
+            assert await r.readline() == b" {%d}\r\n" % len(message)
+            w.write(b"* 3 EXISTS\r\n")  # unrelated untagged update before the grant
+            await w.drain()
+            await asyncio.sleep(0.05)
+            w.write(b"+ go\r\n")
+            await w.drain()
+            self.received.append(await r.readexactly(len(message)))
+            assert await r.readline() == b"\r\n"
+            w.write(b"a1 OK APPEND completed\r\n")
+            await w.drain()
+            await r.read()
+
+    up = TwoLiteralUpstream()
+    await up.start()
+    proxy = await start_proxy(make_config(up.port))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        w.write(b"a1 APPEND {5}\r\n")
+        await w.drain()
+        assert await asyncio.wait_for(r.readline(), 2) == b"+ go\r\n"
+        w.write(b"INBOX {%d}\r\n" % len(message))
+        await w.drain()
+        assert await asyncio.wait_for(r.readline(), 2) == b"* 3 EXISTS\r\n"
+        assert await asyncio.wait_for(r.readline(), 2) == b"+ go\r\n"
+        w.write(message + b"\r\n")
+        await w.drain()
+        assert await asyncio.wait_for(r.readline(), 5) == b"a1 OK APPEND completed\r\n"
+        assert up.received == [b"INBOX", message]
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()

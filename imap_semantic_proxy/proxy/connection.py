@@ -329,6 +329,10 @@ class Connection:
         """Forward one line and any literal data it announces, unchanged."""
         assert self.upstream is not None
         upstream = self.upstream.writer
+        # The tag is on the command's first line only: a continuation line after a literal
+        # (such as `` {N}`` after a mailbox literal) has no command head of its own.
+        head = command_head(line)
+        tag = head[0] if head is not None else None
         while True:
             upstream.write(line)
             literal = literal_at_end(line)
@@ -341,9 +345,8 @@ class Connection:
                 # upstream sends '+' (accepted) or the matching tagged response (rejected).
                 # Store the command tag so unrelated upstream responses are forwarded
                 # normally without releasing the wait.
-                head = command_head(line)
                 event = asyncio.Event()
-                self._sync_literal_tag = head[0] if head is not None else None
+                self._sync_literal_tag = tag
                 self._sync_literal_event = event
                 self._sync_literal_accepted = False
                 await event.wait()
