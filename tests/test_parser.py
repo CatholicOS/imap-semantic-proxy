@@ -248,6 +248,11 @@ def test_undecodable_query_falls_back(charset: bytes) -> None:
     )
 
 
+def test_idna_unicode_error_falls_back() -> None:
+    data = b'a1 SEARCH CHARSET IDNA TEXT "~xn--"\r\n'
+    assert classify_search(data) == PassThrough(b'a1 SEARCH CHARSET IDNA TEXT "xn--"\r\n')
+
+
 def test_quoted_value_starting_with_brace_triggers() -> None:
     result = classify_search(b'a1 SEARCH TEXT "~{draft"\r\n')
     assert isinstance(result, SemanticSearch)
@@ -255,6 +260,8 @@ def test_quoted_value_starting_with_brace_triggers() -> None:
     result = classify_search(b"a1 SEARCH TEXT ~{draft\r\n")
     assert isinstance(result, SemanticSearch)
     assert result.query == "{draft"
+    # "{" cannot start an atom, so the fallback quotes the value.
+    assert result.fallback == b'a1 SEARCH TEXT "{draft"\r\n'
 
 
 def test_fallback_keeps_whitespace() -> None:

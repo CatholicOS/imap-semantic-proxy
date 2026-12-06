@@ -401,7 +401,7 @@ def classify_search(data: bytes) -> SemanticSearch | PassThrough:
     try:
         # str.decode accepts text encodings only (not codecs such as base64 or zlib).
         text = raw[len(SEMANTIC_PREFIX) :].decode(charset or "utf-8").strip()
-    except (LookupError, UnicodeDecodeError):
+    except (LookupError, UnicodeError):  # some codecs (idna) raise plain UnicodeError
         return PassThrough(fallback)
     if has_return or not text:
         return PassThrough(fallback)
@@ -421,6 +421,8 @@ _OTHER_ONE_OPERAND_KEYS = frozenset(
     b" OLDER YOUNGER EMAILID THREADID".split()
 )
 _SEQUENCE_SET_RE = re.compile(rb"[0-9:*,$]+")
+# 1*ASTRING-CHAR: ATOM-CHAR or "]" (RFC 3501 section 9). Anything else must be quoted.
+_ASTRING_ATOM_RE = re.compile(rb'[^(){ %*"\\\x00-\x1f\x7f-\xff]+')
 
 
 def _text_operands(tokens: tuple[Token, ...]) -> Iterator[Token]:
@@ -479,7 +481,7 @@ def _strip(tok: Token, strip: set[int]) -> Token:
     value = _string_value(tok)
     assert value is not None
     stripped = value[len(SEMANTIC_PREFIX) :]
-    if isinstance(tok, Atom) and stripped and not any(c in _ATOM_STOP for c in stripped):
+    if isinstance(tok, Atom) and _ASTRING_ATOM_RE.fullmatch(stripped):
         return Atom(stripped)
     return String(stripped)
 
