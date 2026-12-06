@@ -40,6 +40,8 @@ _STATUS_RESPONSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PREAUTH_RE = re.compile(rb"^\*\s+PREAUTH\b", re.IGNORECASE)
+
 
 @dataclass
 class Endpoint:
@@ -400,10 +402,20 @@ class Connection:
         assert self.upstream is not None
         reader = self.upstream.reader
         try:
-            while line := await read_line(reader):
+            greeting = await read_line(reader)
+            if self._tls_required and _PREAUTH_RE.match(greeting):
+                # The session would start authenticated over plain text, and STARTTLS is
+                # only valid before authentication, so it could never be encrypted.
+                logger.warning("conn=%d upstream sent PREAUTH before STARTTLS; closing", self.id)
+                async with self._client_lock:
+                    await self._send_bye(b"* BYE [PRIVACYREQUIRED] Encryption is required\r\n")
+                return
+            line = greeting
+            while line:
                 self._count_out(line)
                 async with self._client_lock:
                     await self._forward_response(reader, line)
+                line = await read_line(reader)
         except (ConnectionError, ssl.SSLError, OSError, asyncio.IncompleteReadError) as exc:
             logger.debug("conn=%d upstream stream ended: %r", self.id, exc)
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import logging
 import ssl
@@ -865,6 +866,66 @@ async def test_server_without_explicit_tls_uses_implicit_tls_from_config(
             "127.0.0.1", proxy.port, ssl=client_context(ca), server_hostname="localhost"
         )
         assert (await r.readline()).startswith(b"* OK")
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+# -- PREAUTH greeting while STARTTLS is required (connection.py) ------------------------------
+
+
+class PreauthUpstream(Upstream):
+    """Fake Dovecot that starts every session pre-authenticated."""
+
+    def __init__(self) -> None:
+        super().__init__(self.handler_impl)
+        self.received: list[bytes] = []
+
+    async def handler_impl(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        w.write(b"* PREAUTH [CAPABILITY IMAP4rev1] Logged in as user\r\n")
+        await w.drain()
+        while line := await r.readline():
+            self.received.append(line)
+            w.write(line.split(b" ", 1)[0] + b" OK done\r\n")
+            await w.drain()
+
+
+async def test_preauth_greeting_refused_while_starttls_required(
+    ca: trustme.CA, tmp_path: Path
+) -> None:
+    """A PREAUTH session would skip STARTTLS, which is only valid before authentication."""
+    up = PreauthUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path)
+    proxy = await start_proxy(with_tls(make_config(up.port), cert, key, starttls=True))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        greeting = await asyncio.wait_for(r.readline(), 2)
+        assert greeting.startswith(b"* BYE [PRIVACYREQUIRED]")
+        w.write(b"a1 SELECT INBOX\r\n")
+        with contextlib.suppress(ConnectionError):
+            await w.drain()
+        assert await asyncio.wait_for(r.read(), 2) == b""  # session closed
+        assert up.received == []
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+async def test_preauth_greeting_forwarded_over_implicit_tls(ca: trustme.CA, tmp_path: Path) -> None:
+    """Over an encrypted client connection, PREAUTH needs no STARTTLS and passes through."""
+    up = PreauthUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path)
+    proxy = await start_proxy(with_tls(make_config(up.port), cert, key))
+    try:
+        r, w = await asyncio.open_connection(
+            "127.0.0.1", proxy.port, ssl=client_context(ca), server_hostname="localhost"
+        )
+        assert (await r.readline()).startswith(b"* PREAUTH")
+        assert (await command(r, w, b"a1", b"SELECT INBOX"))[-1] == b"a1 OK done\r\n"
         w.close()
     finally:
         await proxy.close()
