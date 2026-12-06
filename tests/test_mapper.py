@@ -52,6 +52,13 @@ def test_folder_matching() -> None:
     assert not folder_matches("archive", mailbox("Archive"))
 
 
+def test_inbox_match_is_ascii_only() -> None:
+    dotless = mailbox("&ATE-nbox", "\u0131nbox")  # dotless i: str.upper() gives "INBOX"
+    assert folder_matches("\u0131nbox", dotless)
+    assert not folder_matches("INBOX", dotless)
+    assert not folder_matches("\u0131nbox", mailbox("INBOX"))
+
+
 @pytest.mark.parametrize(
     ("numbers", "expected"),
     [

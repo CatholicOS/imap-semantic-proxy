@@ -191,7 +191,13 @@ def _parse_result(item: Any) -> SemanticResult | None:
         return None
     if isinstance(uid, bool) or not isinstance(uid, int) or not 0 < uid < 2**32:
         return None
-    if isinstance(score, bool) or not isinstance(score, int | float) or not math.isfinite(score):
+    if isinstance(score, bool) or not isinstance(score, int | float):
+        return None
+    try:
+        score = float(score)  # a huge int overflows here instead of in isfinite
+    except OverflowError:
+        return None
+    if not math.isfinite(score):
         return None
     if uidvalidity is not None and (
         isinstance(uidvalidity, bool)
@@ -199,4 +205,4 @@ def _parse_result(item: Any) -> SemanticResult | None:
         or not 0 < uidvalidity < 2**32  # nz-number (RFC 3501 section 9)
     ):
         return None
-    return SemanticResult(folder=folder, uid=uid, score=float(score), uidvalidity=uidvalidity)
+    return SemanticResult(folder=folder, uid=uid, score=score, uidvalidity=uidvalidity)

@@ -38,9 +38,14 @@ def folder_matches(folder: str, mailbox: SelectedMailbox) -> bool:
     Returns:
         ``True`` if they are the same mailbox.
     """
-    if folder.upper() == "INBOX" or mailbox.name.upper() == "INBOX":
-        return folder.upper() == mailbox.name.upper()
+    if _is_inbox(folder) or _is_inbox(mailbox.name):
+        return _is_inbox(folder) and _is_inbox(mailbox.name)
     return folder in (mailbox.name, mailbox.display_name)
+
+
+def _is_inbox(name: str) -> bool:
+    # ASCII-only: str.upper() would also map, for example, "\u0131nbox" (dotless i) to "INBOX".
+    return name.isascii() and name.upper() == "INBOX"
 
 
 def uids_for_mailbox(results: Iterable[SemanticResult], mailbox: SelectedMailbox) -> list[int]:

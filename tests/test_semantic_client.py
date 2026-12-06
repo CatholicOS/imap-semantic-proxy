@@ -76,6 +76,7 @@ async def test_malformed_items_are_skipped() -> None:
                 {"folder": "INBOX", "uid": 4, "score": "high"},
                 {"folder": "INBOX", "uid": 5, "uidvalidity": "x"},
                 {"folder": "INBOX", "uid": 7, "uidvalidity": 0},
+                {"folder": "INBOX", "uid": 9, "score": 10**400},  # overflows float
                 {"folder": "INBOX", "uid": 8, "uidvalidity": 2**32},
                 "garbage",
                 {"folder": "INBOX", "uid": 6},
