@@ -135,6 +135,106 @@ def test_url_various_control_chars_rejected(url: str) -> None:
         parse_config({"semantic": {"url": url}})
 
 
+def test_duplicate_yaml_key_rejected(tmp_path: Path) -> None:
+    """Duplicate YAML keys must be rejected (last-wins would silently disable TLS)."""
+    p = tmp_path / "dup.yaml"
+    p.write_text(
+        "listen:\n"
+        "  tls:\n"
+        "    cert: /a.pem\n"
+        "    key: /a.pem\n"
+        "    cert: null\n"  # duplicate key — would clear TLS if accepted
+    )
+    with pytest.raises(ConfigError, match="invalid YAML"):
+        load_config(p)
+
+
+def test_duplicate_key_in_merge_operand_rejected(tmp_path: Path) -> None:
+    """Duplicate keys inside a YAML inline merge operand must also be rejected.
+
+    The ``<<`` merge-key is skipped during the duplicate scan, but the mapping it
+    points to can itself contain repeated keys.  With a naive scan those inner
+    duplicates are invisible until ``flatten_mapping`` expands them, which silently
+    keeps only the last value.  A YAML like::
+
+        listen:
+          <<:
+            tls: {cert: /a.pem, key: /a.pem}
+            tls: {}
+
+    would clear TLS settings without raising an error.
+    """
+    p = tmp_path / "merge_dup.yaml"
+    p.write_text(
+        "listen:\n"
+        "  <<:\n"
+        "    tls: {cert: /a.pem, key: /a.pem}\n"
+        "    tls: {}\n"  # duplicate key inside the merge operand
+    )
+    with pytest.raises(ConfigError, match="invalid YAML"):
+        load_config(p)
+
+
+def test_duplicate_key_in_nested_merge_operand_rejected(tmp_path: Path) -> None:
+    """A duplicate inside a merge operand nested in another operand is still found."""
+    p = tmp_path / "nested_merge_dup.yaml"
+    p.write_text("listen:\n  <<:\n    <<: {host: a, host: b}\n")
+    with pytest.raises(ConfigError, match="duplicate key 'host'"):
+        load_config(p)
+
+
+def test_repeated_merge_key_rejected(tmp_path: Path) -> None:
+    """Two ``<<`` entries in one mapping are a duplicate key, like any other.
+
+    Otherwise a second merge could silently replace a merged ``tls`` block (with a
+    certificate and key) by an empty one, which the schema accepts as a plain listener.
+    """
+    p = tmp_path / "repeated_merge.yaml"
+    p.write_text(
+        "listen:\n"
+        "  <<: {tls: {cert: /a.pem, key: /a.pem}}\n"
+        "  <<: {tls: {}}\n"  # second merge key in the same mapping
+    )
+    with pytest.raises(ConfigError, match="duplicate merge key"):
+        load_config(p)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Overriding a merged key is the point of merge keys, not a duplicate.
+        "x-base: &b {host: a}\nlisten:\n  <<: *b\n  host: b\n",
+        # A merge key inside an inline operand must not be constructed as a key.
+        "x-base: &b {port: 1}\nlisten:\n  <<: {<<: *b, host: b}\n",
+        # Merging an anchored mapping that itself overrides a merged key: PyYAML flattens
+        # that node in place, so it must not be re-scanned afterwards as a duplicate.
+        "x-a: &a {host: a}\nx-b: &b {<<: *a, host: b}\nlisten:\n  <<: *b\n",
+        # A sequence of merge operands.
+        "x-a: &a {host: a}\nx-b: &b {port: 1}\nlisten: {<<: [*a, *b], host: c}\n",
+    ],
+)
+def test_merge_keys_without_duplicates_accepted(tmp_path: Path, text: str) -> None:
+    """Negative control: valid merge-key documents must load without a duplicate error."""
+    import yaml
+
+    from imap_semantic_proxy.config.loader import _NoDuplicateLoader
+
+    assert yaml.load(text, Loader=_NoDuplicateLoader)["listen"]
+
+
+def test_non_finite_timeout_rejected() -> None:
+    """Non-finite timeout values (inf, nan) must be rejected."""
+    import math
+
+    with pytest.raises(ConfigError):
+        parse_config({"semantic": {"timeout_s": float("inf")}})
+    with pytest.raises(ConfigError):
+        parse_config({"proxy": {"idle_timeout_s": float("nan")}})
+    # Finite positive values must still be accepted.
+    cfg = parse_config({"semantic": {"timeout_s": 1e10}})
+    assert math.isfinite(cfg.semantic.timeout_s)
+
+
 def test_main_check_config() -> None:
     assert main(["--config", str(EXAMPLE), "--check-config"]) == 0
 

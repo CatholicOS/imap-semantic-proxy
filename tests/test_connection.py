@@ -3,61 +3,25 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-import ssl
 import unittest.mock
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import replace
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 
 import pytest
 import trustme
 
-from imap_semantic_proxy.config import Config, ListenConfig, ProxyConfig, UpstreamConfig
+from imap_semantic_proxy.imap.framing import read_line
 from imap_semantic_proxy.proxy.connection import Connection, Endpoint
 from imap_semantic_proxy.proxy.server import ProxyServer
-
-Handler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
-
-
-class Upstream:
-    """A tiny scripted TCP server standing in for Dovecot."""
-
-    def __init__(self, handler: Handler) -> None:
-        self.handler = handler
-        self.server: asyncio.Server | None = None
-        self.closed = asyncio.Event()
-        self.connections = 0
-
-    async def _handle(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
-        self.connections += 1
-        try:
-            await self.handler(r, w)
-        finally:
-            w.close()
-            self.closed.set()
-
-    async def start(self) -> int:
-        self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
-        return self.server.sockets[0].getsockname()[1]
-
-    async def stop(self) -> None:
-        assert self.server is not None
-        self.server.close()
-
-
-async def echo_handler(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
-    w.write(b"* OK fake ready\r\n")
-    await w.drain()
-    while data := await r.read(65536):
-        w.write(data)
-        await w.drain()
-
-
-def make_config(upstream_port: int, **proxy: float) -> Config:
-    return Config(
-        listen=ListenConfig(host="127.0.0.1", port=0),
-        upstream=UpstreamConfig(host="127.0.0.1", port=upstream_port),
-        proxy=replace(ProxyConfig(connection_timeout_s=5), **proxy),
-    )
+from imap_semantic_proxy.proxy.tls import ServerTLS
+from tests.helpers import (
+    Upstream,
+    client_context,
+    echo_handler,
+    make_config,
+    start_proxy,
+    write_cert,
+)
 
 
 @pytest.fixture
@@ -68,12 +32,6 @@ async def echo_upstream() -> AsyncIterator[Upstream]:
     await up.stop()
 
 
-async def start_proxy(config: Config, ssl_context: ssl.SSLContext | None = None) -> ProxyServer:
-    server = ProxyServer(config, ssl_context)
-    await server.start()
-    return server
-
-
 async def test_bidirectional_forwarding(echo_upstream: Upstream) -> None:
     assert echo_upstream.server is not None
     port = echo_upstream.server.sockets[0].getsockname()[1]
@@ -81,7 +39,13 @@ async def test_bidirectional_forwarding(echo_upstream: Upstream) -> None:
     try:
         r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
         assert await r.readline() == b"* OK fake ready\r\n"
-        payload = os.urandom(300_000)
+        # Non-synchronizing literals ({N+}): the client sends bytes immediately without
+        # waiting for a '+' continuation.  Using {N} here would require the echo server
+        # to issue proper '+' responses, which it does not.
+        payload = b"".join(
+            b"a%d APPEND INBOX {%d+}\r\n" % (i, 4000) + os.urandom(4000) + b"\r\n"
+            for i in range(75)
+        )
         w.write(payload)
         await w.drain()
         assert await r.readexactly(len(payload)) == payload
@@ -158,6 +122,84 @@ async def test_idle_timeout(echo_upstream: Upstream) -> None:
         await proxy.close()
 
 
+async def test_idle_timeout_mid_literal_closes_without_bye() -> None:
+    """A BYE written inside a partly forwarded literal would be read as literal data."""
+
+    async def stalled_literal(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        w.write(b"* OK ready\r\n* 1 FETCH (BODY[] {100}\r\n" + b"y" * 10)
+        await w.drain()
+        await r.read()  # never sends the other 90 bytes
+
+    up = Upstream(stalled_literal)
+    port = await up.start()
+    proxy = await start_proxy(make_config(port, idle_timeout_s=0.3))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        assert await r.readline() == b"* OK ready\r\n"
+        assert await r.readline() == b"* 1 FETCH (BODY[] {100}\r\n"
+        rest = await asyncio.wait_for(r.read(), 2)
+        assert rest == b"y" * 10
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+async def test_slow_long_response_line_does_not_idle_out() -> None:
+    """Progress inside one long line keeps the session alive, not only completed lines.
+
+    Each burst exceeds the 64 KiB stream buffer limit, which is the granularity at which a
+    partial line becomes visible to the proxy.
+    """
+    burst = b" 1234567" * 10_000  # 80 KB
+    expected = b"* SEARCH" + burst * 8 + b"\r\n"
+
+    async def trickle(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        w.write(b"* OK ready\r\n* SEARCH")
+        await w.drain()
+        for _ in range(8):  # 0.1 s apart: 0.8 s in total, longer than the 0.3 s idle timeout
+            await asyncio.sleep(0.1)
+            w.write(burst)
+            await w.drain()
+        w.write(b"\r\n")
+        await w.drain()
+        await r.read()
+
+    up = Upstream(trickle)
+    port = await up.start()
+    proxy = await start_proxy(make_config(port, idle_timeout_s=0.3))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        assert await asyncio.wait_for(read_line(r), 3) == expected
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+async def test_slow_long_command_line_does_not_idle_out(echo_upstream: Upstream) -> None:
+    """The same holds for a long command line arriving slowly from the client."""
+    assert echo_upstream.server is not None
+    port = echo_upstream.server.sockets[0].getsockname()[1]
+    proxy = await start_proxy(make_config(port, idle_timeout_s=0.3))
+    burst = b" ALL" * 20_000  # 80 KB
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        w.write(b"a1 SEARCH")
+        for _ in range(8):  # 0.1 s apart: 0.8 s in total, longer than the 0.3 s idle timeout
+            await asyncio.sleep(0.1)
+            w.write(burst)
+            await w.drain()
+        w.write(b"\r\n")
+        await w.drain()
+        assert await asyncio.wait_for(read_line(r), 3) == b"a1 SEARCH" + burst * 8 + b"\r\n"
+        w.close()
+    finally:
+        await proxy.close()
+
+
 async def test_max_connections(echo_upstream: Upstream) -> None:
     assert echo_upstream.server is not None
     port = echo_upstream.server.sockets[0].getsockname()[1]
@@ -171,15 +213,13 @@ async def test_max_connections(echo_upstream: Upstream) -> None:
         await proxy.close()
 
 
-async def test_tls_listener(echo_upstream: Upstream) -> None:
+async def test_tls_listener(echo_upstream: Upstream, tmp_path: Path) -> None:
     assert echo_upstream.server is not None
     port = echo_upstream.server.sockets[0].getsockname()[1]
     ca = trustme.CA()
-    server_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-    ca.issue_cert("localhost").configure_cert(server_ctx)
-    client_ctx = ssl.create_default_context()
-    ca.configure_trust(client_ctx)
-    proxy = await start_proxy(make_config(port), server_ctx)
+    cert, key = write_cert(ca, tmp_path)
+    client_ctx = client_context(ca)
+    proxy = await start_proxy(make_config(port), ServerTLS(cert, key))
     try:
         r, w = await asyncio.open_connection(
             "127.0.0.1", proxy.port, ssl=client_ctx, server_hostname="localhost"
@@ -338,7 +378,10 @@ async def test_upstream_connected_during_close_is_closed() -> None:
     async def handler(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
         w.write(b"* OK fake ready\r\n")
         await w.drain()
-        await r.read()
+        # The proxy closes this socket with the greeting unread, which may arrive as a reset
+        # rather than an EOF; either way the socket was closed.
+        with contextlib.suppress(ConnectionResetError):
+            await r.read()
         upstream_eof.set()
 
     up = Upstream(handler)

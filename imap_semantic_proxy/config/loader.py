@@ -39,10 +39,13 @@ class TLSConfig:
     Attributes:
         cert: Path to the PEM certificate chain, or ``None`` to listen in plain text.
         key: Path to the PEM private key, or ``None`` to listen in plain text.
+        starttls: Listen in plain text and let clients upgrade with ``STARTTLS`` (typically on
+            port 143) instead of implicit TLS from the first byte (port 993).
     """
 
     cert: Path | None = None
     key: Path | None = None
+    starttls: bool = False
 
     @property
     def enabled(self) -> bool:
@@ -72,10 +75,18 @@ class UpstreamConfig:
     Attributes:
         host: Upstream host name or address.
         port: Upstream TCP port.
+        tls: Connect to upstream with implicit TLS (default: plain TCP, for loopback).
+        tls_verify: Verify the upstream certificate and host name when ``tls`` is on.
+        ca_file: CA bundle used to verify upstream, instead of the system store.
+        server_hostname: Name to verify and send as SNI; defaults to ``host``.
     """
 
     host: str = "127.0.0.1"
     port: int = 10143
+    tls: bool = False
+    tls_verify: bool = True
+    ca_file: Path | None = None
+    server_hostname: str | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +145,72 @@ class Config:
 _LOG_LEVELS = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"}
 
 
+_MERGE_TAG = "tag:yaml.org,2002:merge"
+
+
+class _NoDuplicateLoader(yaml.SafeLoader):
+    """YAML loader that raises on duplicate mapping keys.
+
+    ``yaml.safe_load`` silently keeps the last value for a repeated key.  A second
+    ``listen.tls`` block with no ``cert`` or ``key`` would therefore clear TLS silently.
+    This loader rejects such documents with a descriptive error.
+
+    The check runs over the composed node graph *before* any construction, because
+    ``flatten_mapping`` mutates nodes in place: once a mapping containing a merge key
+    (``<<``) has been flattened, it holds both the merged and the overriding entry for the
+    same key, which would otherwise be mistaken for a duplicate when that anchored mapping is
+    merged again elsewhere.  Every mapping in the graph is checked exactly once, including
+    inline and aliased merge operands and mappings nested inside them; merge keys themselves
+    are never constructed (they have no constructor of their own) and do not count as keys,
+    but a mapping may hold only one of them.
+    """
+
+    def construct_document(self, node: yaml.Node) -> Any:
+        """Reject duplicate keys anywhere in the document, then construct it normally."""
+        self._check_duplicate_keys(node)
+        return super().construct_document(node)
+
+    def _check_duplicate_keys(self, root: yaml.Node) -> None:
+        visited: set[int] = set()
+        stack: list[yaml.Node] = [root]
+        while stack:
+            node = stack.pop()
+            if id(node) in visited:
+                continue
+            visited.add(id(node))
+            if isinstance(node, yaml.SequenceNode):
+                stack.extend(node.value)
+            elif isinstance(node, yaml.MappingNode):
+                seen: set[object] = set()
+                merged = False
+                for key_node, value_node in node.value:
+                    stack.append(value_node)
+                    if key_node.tag == _MERGE_TAG:
+                        # One merge key may take a sequence of operands; a second one in the
+                        # same mapping would silently override what the first merged.
+                        if merged:
+                            raise yaml.constructor.ConstructorError(
+                                "while constructing a mapping",
+                                node.start_mark,
+                                "found duplicate merge key '<<'",
+                                key_node.start_mark,
+                            )
+                        merged = True
+                        continue
+                    stack.append(key_node)
+                    if not isinstance(key_node, yaml.ScalarNode):
+                        continue
+                    key = self.construct_object(key_node, deep=True)
+                    if key in seen:
+                        raise yaml.constructor.ConstructorError(
+                            "while constructing a mapping",
+                            node.start_mark,
+                            f"found duplicate key {key!r}",
+                            key_node.start_mark,
+                        )
+                    seen.add(key)
+
+
 def load_config(path: str | Path) -> Config:
     """Read and validate a YAML configuration file.
 
@@ -154,7 +231,7 @@ def load_config(path: str | Path) -> Config:
     except OSError as exc:
         raise ConfigError(f"cannot read config file {p}: {exc}") from exc
     try:
-        data = yaml.safe_load(text)
+        data = yaml.load(text, Loader=_NoDuplicateLoader)
     except yaml.YAMLError as exc:
         # Report only the problem description and its position; never include source
         # snippets or token values, which may contain secrets.
@@ -183,22 +260,36 @@ def parse_config(data: Any) -> Config:
     listen_raw = _mapping(root.get("listen", {}), "listen")
     _reject_unknown(listen_raw, {"host", "port", "tls"}, "listen")
     tls_raw = _mapping(listen_raw.get("tls", {}), "listen.tls")
-    _reject_unknown(tls_raw, {"cert", "key"}, "listen.tls")
+    _reject_unknown(tls_raw, {"cert", "key", "starttls"}, "listen.tls")
     cert = _opt_path(tls_raw.get("cert"), "listen.tls.cert")
     key = _opt_path(tls_raw.get("key"), "listen.tls.key")
     if (cert is None) != (key is None):
         raise ConfigError("listen.tls.cert and listen.tls.key must be set together")
+    starttls = _bool(tls_raw.get("starttls", TLSConfig.starttls), "listen.tls.starttls")
+    if starttls and cert is None:
+        raise ConfigError("listen.tls.starttls requires listen.tls.cert and listen.tls.key")
     listen = ListenConfig(
         host=_str(listen_raw.get("host", ListenConfig.host), "listen.host"),
         port=_port(listen_raw.get("port", ListenConfig.port), "listen.port"),
-        tls=TLSConfig(cert=cert, key=key),
+        tls=TLSConfig(cert=cert, key=key, starttls=starttls),
     )
 
     up_raw = _mapping(root.get("upstream", {}), "upstream")
-    _reject_unknown(up_raw, {"host", "port"}, "upstream")
+    _reject_unknown(
+        up_raw, {"host", "port", "tls", "tls_verify", "ca_file", "server_hostname"}, "upstream"
+    )
+    server_hostname = up_raw.get("server_hostname")
     upstream = UpstreamConfig(
         host=_str(up_raw.get("host", UpstreamConfig.host), "upstream.host"),
         port=_port(up_raw.get("port", UpstreamConfig.port), "upstream.port"),
+        tls=_bool(up_raw.get("tls", UpstreamConfig.tls), "upstream.tls"),
+        tls_verify=_bool(
+            up_raw.get("tls_verify", UpstreamConfig.tls_verify), "upstream.tls_verify"
+        ),
+        ca_file=_opt_path(up_raw.get("ca_file"), "upstream.ca_file"),
+        server_hostname=(
+            None if server_hostname is None else _str(server_hostname, "upstream.server_hostname")
+        ),
     )
 
     sem_raw = _mapping(root.get("semantic", {}), "semantic")
