@@ -17,10 +17,11 @@ logger = logging.getLogger(__name__)
 class ServerTLS:
     """The client-facing TLS context, reloadable in place.
 
-    The same :class:`ssl.SSLContext` object stays in use for the server's lifetime. On reload,
-    the new certificate and key are first loaded into a throwaway context to validate them, then
-    into the live context. Handshakes that start after the reload use the new certificate, and
-    established sessions are not touched.
+    On reload, the new certificate and key are loaded into a fresh :class:`ssl.SSLContext`,
+    which replaces ``context`` only if loading succeeds. Callers must read ``context`` when a
+    handshake starts, not keep a reference to it: handshakes that start after the reload,
+    including STARTTLS upgrades of sessions accepted before it, then use the new certificate.
+    Established TLS sessions are not touched.
 
     Attributes:
         cert: Path to the PEM certificate chain.
