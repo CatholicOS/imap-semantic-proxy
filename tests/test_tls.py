@@ -906,7 +906,13 @@ async def test_preauth_greeting_refused_while_starttls_required(
         w.write(b"a1 SELECT INBOX\r\n")
         with contextlib.suppress(ConnectionError):
             await w.drain()
-        assert await asyncio.wait_for(r.read(), 2) == b""  # session closed
+        # The session is closed: a clean EOF, or a reset if the proxy closed its socket
+        # with the SELECT still unread.
+        try:
+            rest = await asyncio.wait_for(r.read(), 2)
+        except ConnectionResetError:
+            rest = b""
+        assert rest == b""
         assert up.received == []
         w.close()
     finally:
