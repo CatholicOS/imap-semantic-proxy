@@ -465,9 +465,10 @@ class Connection:
             # Unrelated response (different tag or untagged): forward it normally and keep
             # the synchronizing-literal wait armed.
         client.write(rewrite_capabilities(line, self._capability_policy()))
-        # Status responses (* OK/NO/BAD/BYE/PREAUTH and tagged OK/NO/BAD) cannot carry
-        # literals; skip literal detection to avoid misframing status text as literal data.
-        if not _STATUS_RESPONSE_RE.match(line):
+        # Status responses (* OK/NO/BAD/BYE/PREAUTH and tagged OK/NO/BAD) and "+"
+        # continuation requests cannot carry literals; skip literal detection to avoid
+        # misframing their free text as literal data.
+        if not line.startswith(b"+") and not _STATUS_RESPONSE_RE.match(line):
             while (literal := literal_at_end(line)) is not None:
                 await self._copy(reader, client, literal.size, inbound=False)
                 line = await read_line(reader)

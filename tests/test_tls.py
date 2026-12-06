@@ -989,3 +989,47 @@ async def test_untagged_response_before_second_literal_grant_is_not_a_rejection(
     finally:
         await proxy.close()
         await up.stop()
+
+
+# -- continuation text that looks like a literal marker (connection.py) -----------------------
+
+
+async def test_continuation_text_ending_in_braces_is_not_a_literal() -> None:
+    """A ``+`` continuation carries free text; ``{N}`` at its end announces no literal."""
+
+    class IdleUpstream(Upstream):
+        def __init__(self) -> None:
+            super().__init__(self.handler_impl)
+
+        async def handler_impl(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            w.write(b"* OK ready\r\n")
+            await w.drain()
+            assert await r.readline() == b"a1 IDLE\r\n"
+            w.write(b"+ idling {1000}\r\n")
+            await w.drain()
+            assert await r.readline() == b"DONE\r\n"
+            w.write(b"a1 OK IDLE terminated\r\n")
+            await w.drain()
+            await r.read()
+
+    up = IdleUpstream()
+    await up.start()
+    proxy = await start_proxy(make_config(up.port))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        w.write(b"a1 IDLE\r\n")
+        await w.drain()
+        assert await asyncio.wait_for(r.readline(), 2) == b"+ idling {1000}\r\n"
+        w.write(b"DONE\r\n")
+        await w.drain()
+        assert await asyncio.wait_for(r.readline(), 2) == b"a1 OK IDLE terminated\r\n"
+        # A reply from the proxy itself needs the client lock, which a phantom literal wait
+        # would hold until 1000 more bytes arrived from upstream.
+        w.write(b"a2 COMPRESS DEFLATE\r\n")
+        await w.drain()
+        assert (await asyncio.wait_for(r.readline(), 2)).startswith(b"a2 NO")
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
