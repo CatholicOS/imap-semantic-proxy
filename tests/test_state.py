@@ -19,7 +19,7 @@ from imap_semantic_proxy.proxy.connection import Connection
 from imap_semantic_proxy.proxy.server import ProxyServer
 from imap_semantic_proxy.proxy.tls import ServerTLS
 from tests.fake_imap import FakeImapServer, Mailbox, make_message
-from tests.helpers import client_context, make_config, start_proxy, write_cert
+from tests.helpers import client_context, make_config, start_proxy, with_tls, write_cert
 from tests.imap_client import ImapClient
 
 
@@ -179,6 +179,10 @@ def test_tag_reuse_after_completion_is_fine() -> None:
         ("PLAIN", [b"!!notbase64"], None),
         ("GSSAPI", [b64(b"opaque")], None),
         ("PLAIN", [], None),
+        # SCRAM: only the GS2 header's a= is the authzid; a trailing a= is an extension.
+        ("SCRAM-SHA-256", [b64(b"n,,n=attacker,r=abc,a=victim")], "attacker"),
+        ("SCRAM-SHA-256", [b64(b"n,a=admin,n=alice,r=abc")], "admin"),
+        ("OAUTHBEARER", [b64(b"n,,\x01a=victim\x01auth=Bearer x\x01\x01")], None),
     ],
 )
 def test_sasl_user(mech: str, responses: list[bytes], user: str | None) -> None:
@@ -201,6 +205,47 @@ def test_decode_mailbox_name(raw: bytes, name: str) -> None:
 
 
 # -- integration: state observed through the relay ------------------------------------------
+
+
+def test_pipelined_selects_attribute_responses_in_order() -> None:
+    s = SessionState()
+    feed(s, b"a1 LOGIN alice secret\r\n", b"a1 OK done\r\n")
+    s.on_command(parse_command(b"a2 SELECT INBOX\r\n"))
+    s.on_command(parse_command(b"a3 SELECT Archive\r\n"))
+    for r in (b"* 3 EXISTS\r\n", b"* OK [UIDVALIDITY 1001] ok\r\n", b"a2 OK done\r\n"):
+        s.on_response(r)
+    assert s.selected is not None
+    assert (s.selected.name, s.selected.exists, s.selected.uidvalidity) == ("INBOX", 3, 1001)
+    for r in (b"* 5 EXISTS\r\n", b"* OK [UIDVALIDITY 2002] ok\r\n", b"a3 OK done\r\n"):
+        s.on_response(r)
+    assert s.selected is not None
+    assert (s.selected.name, s.selected.exists, s.selected.uidvalidity) == ("Archive", 5, 2002)
+
+
+def test_bad_select_clears_selection() -> None:
+    s = SessionState()
+    feed(s, b"a1 LOGIN alice secret\r\n", b"a1 OK done\r\n")
+    feed(s, b"a2 SELECT INBOX\r\n", b"a2 OK done\r\n")
+    feed(s, b"a3 SELECT INBOX junk\r\n", b"a3 BAD unexpected argument\r\n")
+    assert s.selected is None
+    assert s.phase is Phase.AUTHENTICATED
+
+
+def test_reserved_tag_reuse_desynchronizes() -> None:
+    s = SessionState()
+    s.on_untracked("x")  # x NOOP outstanding
+    s.on_unparsed("x", "SELECT")  # first line of x SELECT {7}
+    assert s.desynchronized
+
+
+def test_reserved_command_filled_in_when_complete() -> None:
+    s = SessionState()
+    feed(s, b"a1 LOGIN alice secret\r\n", b"a1 OK done\r\n")
+    s.on_unparsed("a2", "SELECT")
+    s.on_command(parse_command(b"a2 SELECT {7}\r\nArchive\r\n"))
+    s.on_response(b"a2 OK done\r\n")
+    assert not s.desynchronized
+    assert s.selected is not None and s.selected.name == "Archive"
 
 
 @pytest.fixture
@@ -345,3 +390,53 @@ async def test_disconnect_clears_state(proxy: ProxyServer, ca: trustme.CA) -> No
         await asyncio.sleep(0.01)
     assert conn.state.phase is Phase.LOGOUT
     assert conn.state.selected is None
+
+
+async def test_idle_before_continuation_keeps_starttls_guard(
+    fake: FakeImapServer, ca: trustme.CA, tmp_path: Path
+) -> None:
+    cert, key = write_cert(ca, tmp_path)
+    config = with_tls(make_config(fake.port), cert, key, starttls=True)
+    proxy = await start_proxy(config, ServerTLS(cert, key))
+    try:
+        c = await ImapClient.connect(proxy.port)
+        # IDLE is not accepted yet when LOGIN arrives, so LOGIN is still a command.
+        await c.send(b"a IDLE\r\nb LOGIN alice@example.com secret\r\n")
+        resp = await c.until_tagged("b")
+        assert resp[-1].startswith(b"b NO [PRIVACYREQUIRED]")
+        assert not any(cmd.startswith(b"LOGIN") for cmd in fake.commands())
+        await c.close()
+    finally:
+        await proxy.close()
+
+
+async def test_done_ends_idle_continuation(proxy: ProxyServer, ca: trustme.CA) -> None:
+    c, conn = await connect(proxy, ca)
+    await c.command("a1", "LOGIN alice@example.com secret")
+    await c.command("a2", "SELECT INBOX")
+    await c.send(b"a3 IDLE\r\n")
+    assert (await c.read_response()).startswith(b"+")
+    await c.send(b"DONE\r\na4 SELECT Archive\r\n")
+    await c.until_tagged("a3")
+    assert (await c.until_tagged("a4"))[-1].startswith(b"a4 OK")
+    assert conn.state.selected is not None and conn.state.selected.name == "Archive"
+    await c.close()
+
+
+async def test_slow_captured_literal_counts_as_activity(
+    fake: FakeImapServer, ca: trustme.CA, tmp_path: Path
+) -> None:
+    cert, key = write_cert(ca, tmp_path)
+    proxy = await start_proxy(make_config(fake.port, idle_timeout_s=1.0), ServerTLS(cert, key))
+    try:
+        c, _ = await connect(proxy, ca)
+        await c.send(b"a1 LOGIN alice@example.com {6}\r\n")
+        assert (await c.read_response()).startswith(b"+")
+        for byte in b"secret":  # 1.8 s in all, longer than the idle timeout
+            await c.send(bytes([byte]))
+            await asyncio.sleep(0.3)
+        await c.send(b"\r\n")
+        assert (await c.until_tagged("a1"))[-1].startswith(b"a1 OK")
+        await c.close()
+    finally:
+        await proxy.close()

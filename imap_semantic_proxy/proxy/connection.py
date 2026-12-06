@@ -137,6 +137,8 @@ class Connection:
         self.state = SessionState()
         # Tag of an AUTHENTICATE/IDLE in progress: client lines are data until it completes.
         self._continuation: tuple[str, str] | None = None
+        # Set once Dovecot sends "+" for that command: only then are client lines data.
+        self._continuation_active = False
         # Pending answer to a synchronizing literal: True for "+", False if the command ended.
         self._literal_wait: tuple[str, asyncio.Future[bool]] | None = None
 
@@ -261,7 +263,7 @@ class Connection:
         try:
             while line := await self._read_client_line():
                 self._count_in(line)
-                if self._continuation is not None:
+                if self._continuation is not None and self._continuation_active:
                     await self._forward_continuation(line)
                     continue
                 head = command_head(line)
@@ -347,6 +349,10 @@ class Connection:
         assert self.upstream is not None and self._continuation is not None
         if self._continuation[1] == "AUTHENTICATE":
             self.state.on_auth_continuation(line)
+        elif line.rstrip(b"\r\n").upper() == b"DONE":
+            # IDLE ends here; what follows is commands again. The tag stays outstanding
+            # in the session state until its completion arrives.
+            self._end_continuation()
         self.upstream.writer.write(line)
         await self.upstream.writer.drain()
 
@@ -363,16 +369,21 @@ class Connection:
         upstream = self.upstream.writer
         tag, name = head if head is not None else (None, None)
         capture = bytearray() if name in TRACKED_COMMANDS else None
-        if tag is not None and capture is None:
-            self.state.on_untracked(tag)
+        if tag is not None and name is not None:
+            # Claim the tag before any of the command reaches Dovecot.
+            if capture is None:
+                self.state.on_untracked(tag)
+            else:
+                self.state.on_unparsed(tag, name)
         if tag is not None and name in _CONTINUATION_COMMANDS:
             self._continuation = (tag, name)
+            self._continuation_active = False
         while True:
             literal = literal_at_end(line)
             if capture is not None:
                 capture += line
                 if literal is None:
-                    self._track(tag, name, capture)
+                    self._track(capture)
             wait = None
             if literal is not None and literal.synchronizing and tag is not None:
                 wait = asyncio.get_running_loop().create_future()
@@ -389,14 +400,17 @@ class Connection:
                 if not accepted:
                     return
             if capture is not None and len(capture) + literal.size <= _MAX_CAPTURE:
-                data = await self.client.reader.readexactly(literal.size)
-                self._count_in(data)
-                capture += data
-                upstream.write(data)
+                remaining = literal.size
+                while remaining:
+                    data = await self.client.reader.read(min(remaining, _CHUNK_SIZE))
+                    if not data:
+                        raise asyncio.IncompleteReadError(bytes(capture), remaining)
+                    remaining -= len(data)
+                    self._count_in(data)
+                    capture += data
+                    upstream.write(data)
             else:
-                if capture is not None and tag is not None and name is not None:
-                    # Too large to parse: record the command with unknown details.
-                    self.state.on_unparsed(tag, name)
+                # Too large to parse: the command stays recorded with unknown details.
                 capture = None
                 await self._copy(self.client.reader, upstream, literal.size, inbound=True)
             line = await self._read_client_line()
@@ -404,13 +418,12 @@ class Connection:
                 raise _ClosedError
             self._count_in(line)
 
-    def _track(self, tag: str | None, name: str | None, data: bytearray) -> None:
+    def _track(self, data: bytearray) -> None:
         try:
             self.state.on_command(parse_command(bytes(data)))
         except ParseError as exc:
+            # The command stays recorded with unknown details (see _forward_command).
             logger.debug("conn=%d cannot parse tracked command: %s", self.id, exc)
-            if tag is not None and name is not None:
-                self.state.on_unparsed(tag, name)
 
     async def _starttls(self, tag: str) -> None:
         if self.client_tls or self._starttls_context is None:
@@ -483,11 +496,17 @@ class Connection:
         if line.startswith(b"+"):
             if wait is not None and not wait[1].done():
                 wait[1].set_result(True)
+            elif self._continuation is not None:
+                self._continuation_active = True
         elif tag is not None:
             if self._continuation is not None and self._continuation[0] == tag:
-                self._continuation = None
+                self._end_continuation()
             if wait is not None and wait[0] == tag and not wait[1].done():
                 wait[1].set_result(False)
+
+    def _end_continuation(self) -> None:
+        self._continuation = None
+        self._continuation_active = False
 
     async def _forward_response(self, reader: asyncio.StreamReader, line: bytes) -> None:
         """Forward one response, including literals, while holding the client lock."""

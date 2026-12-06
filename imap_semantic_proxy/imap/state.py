@@ -86,6 +86,8 @@ class _Pending:
     mechanism: str | None = None
     mailbox: SelectedMailbox | None = None
     sasl_responses: list[bytes] = field(default_factory=list)
+    # Reserved by on_unparsed when the first line was sent; on_command may fill in details.
+    reserved: bool = False
 
 
 @dataclass
@@ -105,7 +107,9 @@ class SessionState:
     selected: SelectedMailbox | None = None
     desynchronized: bool = False
     _pending: dict[str, _Pending] = field(default_factory=dict, repr=False)
-    _selecting: _Pending | None = field(default=None, repr=False)
+    # Outstanding SELECT/EXAMINE commands in the order sent. Dovecot answers them in order,
+    # so untagged responses describe the first one.
+    _selecting: list[_Pending] = field(default_factory=list, repr=False)
     _authenticating: _Pending | None = field(default=None, repr=False)
 
     @property
@@ -126,9 +130,15 @@ class SessionState:
         if name not in TRACKED_COMMANDS:
             self.on_untracked(command.tag)
             return
-        if not self._claim_tag(command.tag):
+        reserved = self._pending.get(command.tag)
+        if reserved is not None and reserved.reserved and reserved.kind == name:
+            # The tag was claimed when the command's first line was sent.
+            pending = reserved
+            pending.reserved = False
+        elif not self._claim_tag(command.tag):
             return
-        pending = _Pending(kind=name)
+        else:
+            pending = _Pending(kind=name)
         args = command.args
         if name == "LOGIN" and args:
             pending.user = _text(args[0])
@@ -145,16 +155,19 @@ class SessionState:
             pending.mailbox = SelectedMailbox(
                 name=wire, display_name=decode_mailbox_name(raw), read_only=name == "EXAMINE"
             )
-            self._selecting = pending
+            if not any(p is pending for p in self._selecting):
+                self._selecting.append(pending)
         self._pending[command.tag] = pending
 
     def on_unparsed(self, tag: str, name: str) -> None:
-        """Record a tracked command whose arguments the proxy could not read.
+        """Record a tracked command whose arguments are not (yet) known.
 
-        This happens when the command is malformed or too large to capture. Dovecot may
-        still accept it, so its effect is applied with the details unknown: a successful
-        ``SELECT`` / ``EXAMINE`` leaves no known mailbox selected, and a successful ``LOGIN``
-        / ``AUTHENTICATE`` leaves no known user. Semantic searches then fall back.
+        The relay calls this when it sends a tracked command's first line, so the tag is
+        claimed before Dovecot can answer. :meth:`on_command` later fills in the details. If it
+        never does, because the command is malformed or too large to capture, the effect is
+        applied with the details unknown: a successful ``SELECT`` / ``EXAMINE`` leaves no
+        known mailbox selected, and a successful ``LOGIN`` / ``AUTHENTICATE`` leaves no known
+        user. Semantic searches then fall back.
 
         Args:
             tag: The command's tag.
@@ -162,11 +175,11 @@ class SessionState:
         """
         if not self._claim_tag(tag):
             return
-        pending = _Pending(kind=name)
+        pending = _Pending(kind=name, reserved=True)
         if name == "AUTHENTICATE":
             self._authenticating = pending
         elif name in ("SELECT", "EXAMINE"):
-            self._selecting = pending
+            self._selecting.append(pending)
         self._pending[tag] = pending
 
     def on_untracked(self, tag: str) -> None:
@@ -190,7 +203,8 @@ class SessionState:
         self.desynchronized = True
         self.user = None
         self.selected = None
-        self._selecting = self._authenticating = None
+        self._selecting = []
+        self._authenticating = None
 
     def on_auth_continuation(self, line: bytes) -> None:
         """Record a SASL client response sent during ``AUTHENTICATE``.
@@ -227,7 +241,8 @@ class SessionState:
         self.phase = Phase.LOGOUT
         self.selected = None
         self._pending.clear()
-        self._selecting = self._authenticating = None
+        self._selecting = []
+        self._authenticating = None
 
     def _on_untagged(self, line: bytes) -> None:
         if self.desynchronized:
@@ -236,7 +251,7 @@ class SessionState:
             return
         # While a SELECT is pending, its responses describe the new mailbox, which is
         # unknown (None) if the command could not be parsed.
-        target = self._selecting.mailbox if self._selecting is not None else self.selected
+        target = self._selecting[0].mailbox if self._selecting else self.selected
         if m := _EXISTS_RE.match(line):
             if target is not None:
                 target.exists = int(m.group(1))
@@ -255,8 +270,7 @@ class SessionState:
         pending = self._pending.pop(tag, None)
         if pending is None or self.desynchronized:
             return
-        if pending is self._selecting:
-            self._selecting = None
+        self._selecting = [p for p in self._selecting if p is not pending]
         if pending is self._authenticating:
             self._authenticating = None
         ok = status == "OK"
@@ -275,8 +289,10 @@ class SessionState:
                 self.selected = pending.mailbox  # None if the name could not be read
                 self.phase = Phase.SELECTED
                 logger.debug("selected %s", self.selected)
-            elif status == "NO":
-                # RFC 3501 6.3.1: a failed SELECT leaves no mailbox selected.
+            else:
+                # RFC 3501 6.3.1: a failed SELECT leaves no mailbox selected. A BAD may mean
+                # Dovecot never processed the command and kept the old mailbox, but either
+                # way the selection is no longer known for certain, so treat it as cleared.
                 self.selected = None
                 if self.authenticated:
                     self.phase = Phase.AUTHENTICATED
@@ -330,12 +346,17 @@ def sasl_user(mechanism: str, responses: list[bytes]) -> str | None:
         m = re.match(rb"user=([^\x01]*)", first)
         user = m.group(1) if m else None
     elif mechanism == "OAUTHBEARER" or mechanism.startswith("SCRAM-"):
-        m = re.search(rb"(?:^|,)a=([^,]*)", first)
-        if m is None and mechanism.startswith("SCRAM-"):
-            m = re.search(rb"(?:^|,)n=([^,]*)", first)
-        if m is not None:
-            # SASL saslname escaping: =2C is ',' and =3D is '='.
-            user = m.group(1).replace(b"=2C", b",").replace(b"=3D", b"=")
+        # Both start with a GS2 header, "<cbind-flag>,[a=<authzid>],". Only that field is the
+        # authorization identity; an "a=" later in the message is something else.
+        parts = first.split(b",", 2)
+        if len(parts) == 3:
+            name: bytes | None = parts[1][2:] if parts[1].startswith(b"a=") else None
+            if name is None and mechanism.startswith("SCRAM-"):
+                attr = parts[2].split(b",", 1)[0]  # client-first-message-bare starts "n="
+                name = attr[2:] if attr.startswith(b"n=") else None
+            if name is not None:
+                # SASL saslname escaping: =2C is ',' and =3D is '='.
+                user = name.replace(b"=2C", b",").replace(b"=3D", b"=")
     if not user:
         return None
     return user.decode("utf-8", "replace")
