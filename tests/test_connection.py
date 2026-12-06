@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import trustme
 
+from imap_semantic_proxy.imap.framing import read_line
 from imap_semantic_proxy.proxy.connection import Connection, Endpoint
 from imap_semantic_proxy.proxy.server import ProxyServer
 from imap_semantic_proxy.proxy.tls import ServerTLS
@@ -142,6 +143,61 @@ async def test_idle_timeout_mid_literal_closes_without_bye() -> None:
     finally:
         await proxy.close()
         await up.stop()
+
+
+async def test_slow_long_response_line_does_not_idle_out() -> None:
+    """Progress inside one long line keeps the session alive, not only completed lines.
+
+    Each burst exceeds the 64 KiB stream buffer limit, which is the granularity at which a
+    partial line becomes visible to the proxy.
+    """
+    burst = b" 1234567" * 10_000  # 80 KB
+    expected = b"* SEARCH" + burst * 8 + b"\r\n"
+
+    async def trickle(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        w.write(b"* OK ready\r\n* SEARCH")
+        await w.drain()
+        for _ in range(8):  # 0.1 s apart: 0.8 s in total, longer than the 0.3 s idle timeout
+            await asyncio.sleep(0.1)
+            w.write(burst)
+            await w.drain()
+        w.write(b"\r\n")
+        await w.drain()
+        await r.read()
+
+    up = Upstream(trickle)
+    port = await up.start()
+    proxy = await start_proxy(make_config(port, idle_timeout_s=0.3))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        assert await asyncio.wait_for(read_line(r), 3) == expected
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+async def test_slow_long_command_line_does_not_idle_out(echo_upstream: Upstream) -> None:
+    """The same holds for a long command line arriving slowly from the client."""
+    assert echo_upstream.server is not None
+    port = echo_upstream.server.sockets[0].getsockname()[1]
+    proxy = await start_proxy(make_config(port, idle_timeout_s=0.3))
+    burst = b" ALL" * 20_000  # 80 KB
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        w.write(b"a1 SEARCH")
+        for _ in range(8):  # 0.1 s apart: 0.8 s in total, longer than the 0.3 s idle timeout
+            await asyncio.sleep(0.1)
+            w.write(burst)
+            await w.drain()
+        w.write(b"\r\n")
+        await w.drain()
+        assert await asyncio.wait_for(read_line(r), 3) == b"a1 SEARCH" + burst * 8 + b"\r\n"
+        w.close()
+    finally:
+        await proxy.close()
 
 
 async def test_max_connections(echo_upstream: Upstream) -> None:

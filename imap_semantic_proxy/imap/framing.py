@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 __all__ = ["LineTooLongError", "LiteralSpec", "command_head", "literal_at_end", "read_line"]
@@ -50,7 +51,12 @@ def literal_at_end(line: bytes) -> LiteralSpec | None:
     return LiteralSpec(size=int(m.group(1)), synchronizing=m.group(2) == b"")
 
 
-async def read_line(reader: asyncio.StreamReader, max_len: int | None = None) -> bytes:
+async def read_line(
+    reader: asyncio.StreamReader,
+    max_len: int | None = None,
+    *,
+    on_progress: Callable[[], None] | None = None,
+) -> bytes:
     """Read one line, up to and including the line feed, of any length.
 
     Unlike :meth:`asyncio.StreamReader.readline`, lines longer than the reader's buffer limit
@@ -59,6 +65,8 @@ async def read_line(reader: asyncio.StreamReader, max_len: int | None = None) ->
     Args:
         reader: The stream to read from.
         max_len: Optional upper bound on the line length.
+        on_progress: Called after each part of the line is read: once per buffer-limit-sized
+            part of a long line, and once for the final part.
 
     Returns:
         The line including its terminator, a partial line if EOF arrived mid-line, or ``b""``
@@ -81,6 +89,8 @@ async def read_line(reader: asyncio.StreamReader, max_len: int | None = None) ->
             done = True
         parts.append(part)
         total += len(part)
+        if on_progress is not None:
+            on_progress()
         if max_len is not None and total > max_len:
             raise LineTooLongError(f"line exceeds {max_len} bytes")
         if done:

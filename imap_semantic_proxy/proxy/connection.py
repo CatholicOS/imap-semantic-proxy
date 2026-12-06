@@ -255,7 +255,7 @@ class Connection:
 
     async def _client_to_upstream(self) -> None:
         try:
-            while line := await read_line(self.client.reader, _MAX_CLIENT_LINE):
+            while line := await self._read_client_line():
                 self._count_in(line)
                 head = command_head(line)
                 if head is not None:
@@ -319,7 +319,7 @@ class Connection:
         drained.  This continues until a line with no trailing literal is consumed.
         """
         while True:
-            line = await read_line(self.client.reader, _MAX_CLIENT_LINE)
+            line = await self._read_client_line()
             if not line:
                 raise _ClosedError
             self._count_in(line)
@@ -367,7 +367,7 @@ class Connection:
                     # the client will not send them, so return to command parsing.
                     return
             await self._copy(self.client.reader, upstream, literal.size, inbound=True)
-            line = await read_line(self.client.reader, _MAX_CLIENT_LINE)
+            line = await self._read_client_line()
             if not line:
                 raise _ClosedError
             self._count_in(line)
@@ -415,7 +415,7 @@ class Connection:
         assert self.upstream is not None
         reader = self.upstream.reader
         try:
-            greeting = await read_line(reader)
+            greeting = await self._read_upstream_line(reader)
             if self._tls_required and _PREAUTH_RE.match(greeting):
                 # The session would start authenticated over plain text, and STARTTLS is
                 # only valid before authentication, so it could never be encrypted.
@@ -431,7 +431,7 @@ class Connection:
                     self._response_open = True
                     await self._forward_response(reader, line)
                     self._response_open = False
-                line = await read_line(reader)
+                line = await self._read_upstream_line(reader)
         except (ConnectionError, ssl.SSLError, OSError, asyncio.IncompleteReadError) as exc:
             logger.debug("conn=%d upstream stream ended: %r", self.id, exc)
 
@@ -477,18 +477,18 @@ class Connection:
                 return
             # Unrelated response (different tag or untagged): forward it normally and keep
             # the synchronizing-literal wait armed.
-        client.write(rewrite_capabilities(line, self._capability_policy()))
+        await self._write_long(client, rewrite_capabilities(line, self._capability_policy()))
         # Status responses (* OK/NO/BAD/BYE/PREAUTH and tagged OK/NO/BAD) and "+"
         # continuation requests cannot carry literals; skip literal detection to avoid
         # misframing their free text as literal data.
         if not line.startswith(b"+") and not _STATUS_RESPONSE_RE.match(line):
             while (literal := literal_at_end(line)) is not None:
                 await self._copy(reader, client, literal.size, inbound=False)
-                line = await read_line(reader)
+                line = await self._read_upstream_line(reader)
                 if not line:
                     break
                 self._count_out(line)
-                client.write(line)
+                await self._write_long(client, line)
         await client.drain()
 
     # -- helpers --------------------------------------------------------------------------
@@ -514,6 +514,31 @@ class Connection:
                 self._count_in(chunk)
             else:
                 self._count_out(chunk)
+
+    async def _read_client_line(self) -> bytes:
+        """Read one command line from the client; partial progress counts as activity."""
+        return await read_line(
+            self.client.reader, _MAX_CLIENT_LINE, on_progress=self._activity.touch
+        )
+
+    async def _read_upstream_line(self, reader: asyncio.StreamReader) -> bytes:
+        """Read one response line from upstream; partial progress counts as activity."""
+        return await read_line(reader, on_progress=self._activity.touch)
+
+    async def _write_long(self, writer: asyncio.StreamWriter, data: bytes) -> None:
+        """Write ``data``; past one chunk, drain each chunk and count it as activity.
+
+        A slow reader can take a while to accept a long line; refreshing the idle deadline
+        as its chunks are accepted keeps an active session from timing out.
+        """
+        if len(data) <= _CHUNK_SIZE:
+            writer.write(data)
+            return
+        view = memoryview(data)
+        for start in range(0, len(data), _CHUNK_SIZE):
+            writer.write(view[start : start + _CHUNK_SIZE])
+            await writer.drain()
+            self._activity.touch()
 
     def _count_in(self, data: bytes) -> None:
         self._activity.bytes_in += len(data)
