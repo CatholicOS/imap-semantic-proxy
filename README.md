@@ -53,6 +53,10 @@ FairEmail lets you set a default search prefix per account; other clients can ty
 
 This proxy is a client of the `mail-semantic-search` API — it does not embed or index mail itself. The indexing pipeline, pgvector schema, and embedding services live there.
 
+## Testing
+
+See [docs/testing.md](docs/testing.md) for the automated end-to-end suite and the manual FairEmail/Thunderbird checklist.
+
 ## Development setup
 
 ```bash
