@@ -5,11 +5,13 @@ tokenized into atoms, strings and parenthesized lists (RFC 3501 section 9). ``SE
 ``UID SEARCH`` commands are then classified as either a semantic search or a pass-through.
 
 Semantic trigger
-    A search key whose string argument starts with ``~``, for example ``TEXT "~papal
+    A text search key whose string argument starts with ``~``, for example ``TEXT "~papal
     encyclicals"``. Clients often search several fields with the same query
-    (``OR SUBJECT "~x" BODY "~x"``), so a ``~`` string anywhere among the search keys (except as
-    the ``CHARSET`` argument) triggers. The first such string becomes the query. The other
-    criteria are ignored, because semantic results replace keyword matching.
+    (``OR SUBJECT "~x" BODY "~x"``), so the ``~`` counts in the string operand of any text key
+    (``TEXT``, ``BODY``, ``SUBJECT``, ``FROM``, ``TO``, ``CC``, ``BCC``, and the value of
+    ``HEADER``). Other operands, such as ``KEYWORD`` flags or the ``CHARSET`` name, never
+    trigger. The first such string becomes the query. The other criteria are ignored, because
+    semantic results replace keyword matching.
 
 The parser takes complete command bytes and has no stream state. :func:`read_command` collects
 one complete command, with its literals, from a stream, so pipelined commands come out one at a
@@ -143,6 +145,11 @@ class PassThrough:
 
 _LITERAL_HEAD_RE = re.compile(rb"~?\{(\d{1,19})([+-]?)\}\r\n")
 _ATOM_STOP = frozenset(b" ()\r\n")
+# Atoms that may carry a bracketed section, which can itself contain spaces and parentheses:
+# ``BODY.PEEK[HEADER.FIELDS (FROM TO)]``. A ``[`` in any other atom is an ordinary character.
+_SECTION_ATOM_RE = re.compile(rb"(?:BODY|BINARY)(?:\.PEEK|\.SIZE)?", re.IGNORECASE)
+# Deeper parenthesis nesting is refused, which bounds recursion in rendering and the search walk.
+MAX_NESTING = 64
 
 
 def tokenize(data: bytes) -> list[Token]:
@@ -157,8 +164,8 @@ def tokenize(data: bytes) -> list[Token]:
         The top-level tokens.
 
     Raises:
-        ParseError: On unbalanced parentheses, an unterminated quoted string, or a truncated
-            literal.
+        ParseError: On unbalanced or too deeply nested parentheses, an unterminated quoted
+            string, or a truncated literal.
     """
     return list(_Tokenizer(data).tokens())
 
@@ -177,6 +184,8 @@ class _Tokenizer:
             if c in b" \r\n":
                 self.pos += 1
             elif c == ord("("):
+                if len(stack) > MAX_NESTING:
+                    raise ParseError("parentheses nested too deeply")
                 stack.append([])
                 self.pos += 1
             elif c == ord(")"):
@@ -187,7 +196,9 @@ class _Tokenizer:
                 self.pos += 1
             elif c == ord('"'):
                 stack[-1].append(self._quoted())
-            elif c == ord("{") or (c == ord("~") and data[self.pos + 1 : self.pos + 2] == b"{"):
+            elif c == ord("{") or (
+                c == ord("~") and _LITERAL_HEAD_RE.match(data, self.pos) is not None
+            ):
                 stack[-1].append(self._literal())
             else:
                 stack[-1].append(self._atom())
@@ -233,7 +244,7 @@ class _Tokenizer:
         depth = 0
         while i < len(data):
             c = data[i]
-            if c == ord("["):
+            if c == ord("[") and (depth or _SECTION_ATOM_RE.fullmatch(data, self.pos, i)):
                 depth += 1
             elif c == ord("]") and depth:
                 depth -= 1
@@ -350,7 +361,8 @@ def classify_search(data: bytes) -> SemanticSearch | PassThrough:
         :class:`SemanticSearch` if the command carries a usable ``~`` query, otherwise
         :class:`PassThrough`. A malformed command passes through unchanged, so Dovecot reports
         the error. ``SEARCH RETURN (...)`` (ESEARCH, RFC 4731) always passes through, but with
-        ``~`` prefixes stripped so the client still gets keyword results.
+        ``~`` prefixes stripped so the client still gets keyword results. So does a query that
+        cannot be decoded with the command's ``CHARSET``.
     """
     try:
         cmd = parse_command(data)
@@ -359,34 +371,95 @@ def classify_search(data: bytes) -> SemanticSearch | PassThrough:
     if cmd.name not in ("SEARCH", "UID SEARCH"):
         return PassThrough(to_nonsync_literals(data))
 
-    query: bytes | None = None
+    args = cmd.args
+    start = 0
     has_return = False
-    skip_next = False
-    for i, tok in enumerate(cmd.args):
-        if skip_next:
-            skip_next = False
-            continue
-        if isinstance(tok, Atom) and tok.value.upper() == b"CHARSET":
-            skip_next = True
-            continue
-        if i == 0 and isinstance(tok, Atom) and tok.value.upper() == b"RETURN":
-            has_return = True
-            skip_next = True  # the RETURN option list
-            continue
-        found = _first_trigger(tok)
-        if found is not None:
-            query = found
-            break
+    if args and isinstance(args[0], Atom) and args[0].value.upper() == b"RETURN":
+        has_return = True
+        start = 2
+    charset: str | None = None
+    if (
+        len(args) > start + 1
+        and isinstance(args[start], Atom)
+        and args[start].value.upper() == b"CHARSET"
+    ):
+        name = _string_value(args[start + 1])
+        charset = name.decode("ascii", "replace") if name is not None else ""
+        start += 2
 
-    if query is None:
+    triggers = [
+        tok
+        for tok in _text_operands(args[start:])
+        if (value := _string_value(tok)) is not None and value.startswith(SEMANTIC_PREFIX)
+    ]
+    if not triggers:
         return PassThrough(to_nonsync_literals(data))
-    fallback = _render_command(cmd, _strip_triggers(cmd.args))
-    text = query[len(SEMANTIC_PREFIX) :].decode("utf-8", "replace").strip()
+    strip = {id(tok) for tok in triggers}
+    fallback = _render_command(cmd, args[:start] + tuple(_strip(t, strip) for t in args[start:]))
+    raw = _string_value(triggers[0])
+    assert raw is not None
+    try:
+        # str.decode accepts text encodings only (not codecs such as base64 or zlib).
+        text = raw[len(SEMANTIC_PREFIX) :].decode(charset or "utf-8").strip()
+    except (LookupError, UnicodeDecodeError):
+        return PassThrough(fallback)
     if has_return or not text:
         return PassThrough(fallback)
     return SemanticSearch(
         tag=cmd.tag, query=text, uid_mode=cmd.name == "UID SEARCH", fallback=fallback
     )
+
+
+# Search keys (RFC 3501 section 6.4.4, plus common extensions) by the operands they take.
+_NO_OPERAND_KEYS = frozenset(
+    b"ALL ANSWERED DELETED DRAFT FLAGGED NEW OLD RECENT SEEN UNANSWERED UNDELETED UNDRAFT"
+    b" UNFLAGGED UNSEEN NOT OR".split()
+)
+_TEXT_KEYS = frozenset(b"BCC BODY CC FROM SUBJECT TEXT TO".split())
+_OTHER_ONE_OPERAND_KEYS = frozenset(
+    b"BEFORE ON SINCE SENTBEFORE SENTON SENTSINCE LARGER SMALLER UID KEYWORD UNKEYWORD"
+    b" OLDER YOUNGER EMAILID THREADID".split()
+)
+_SEQUENCE_SET_RE = re.compile(rb"[0-9:*,$]+")
+
+
+def _text_operands(tokens: tuple[Token, ...]) -> Iterator[Token]:
+    """Yield the string operands of text search keys, in order.
+
+    ``NOT`` and ``OR`` only prefix the keys that follow them, so the walk is linear within
+    each parenthesized group. It stops at a key it does not know, because the number of
+    operands that key takes is unknown.
+    """
+    stack: list[Iterator[Token]] = [iter(tokens)]
+    while stack:
+        tok = next(stack[-1], None)
+        if tok is None:
+            stack.pop()
+            continue
+        if isinstance(tok, ParenList):
+            stack.append(iter(tok.items))
+            continue
+        key = tok.value.upper() if isinstance(tok, Atom) else None
+        if key is None:
+            return
+        if key in _NO_OPERAND_KEYS or _SEQUENCE_SET_RE.fullmatch(key):
+            continue
+        if key in _TEXT_KEYS or key in _OTHER_ONE_OPERAND_KEYS:
+            operand = next(stack[-1], None)
+            if operand is None:
+                return
+            if key in _TEXT_KEYS:
+                yield operand
+            continue
+        if key == b"HEADER":
+            if next(stack[-1], None) is None:  # the field name
+                return
+            operand = next(stack[-1], None)
+            if operand is None:
+                return
+            yield operand
+            continue
+        return
 
 
 def _string_value(tok: Token) -> bytes | None:
@@ -397,42 +470,15 @@ def _string_value(tok: Token) -> bytes | None:
     return None
 
 
-def _first_trigger(tok: Token) -> bytes | None:
+def _strip(tok: Token, strip: set[int]) -> Token:
+    """Remove the ``~`` from the tokens in ``strip`` (by identity), keeping everything else."""
     if isinstance(tok, ParenList):
-        for item in tok.items:
-            found = _first_trigger(item)
-            if found is not None:
-                return found
-        return None
-    value = _string_value(tok)
-    if value is not None and value.startswith(SEMANTIC_PREFIX) and not value.startswith(b"~{"):
-        return value
-    return None
-
-
-def _strip_triggers(tokens: tuple[Token, ...]) -> tuple[Token, ...]:
-    out: list[Token] = []
-    after_charset = False
-    for tok in tokens:
-        if after_charset:
-            out.append(tok)
-            after_charset = False
-            continue
-        if isinstance(tok, Atom) and tok.value.upper() == b"CHARSET":
-            after_charset = True
-            out.append(tok)
-            continue
-        out.append(_strip_one(tok))
-    return tuple(out)
-
-
-def _strip_one(tok: Token) -> Token:
-    if isinstance(tok, ParenList):
-        return ParenList(tuple(_strip_one(t) for t in tok.items))
-    value = _string_value(tok)
-    if value is None or not value.startswith(SEMANTIC_PREFIX) or value.startswith(b"~{"):
+        return ParenList(tuple(_strip(t, strip) for t in tok.items))
+    if id(tok) not in strip:
         return tok
-    stripped = value[len(SEMANTIC_PREFIX) :].lstrip()
+    value = _string_value(tok)
+    assert value is not None
+    stripped = value[len(SEMANTIC_PREFIX) :]
     if isinstance(tok, Atom) and stripped and not any(c in _ATOM_STOP for c in stripped):
         return Atom(stripped)
     return String(stripped)
@@ -475,6 +521,8 @@ async def read_command(
         asyncio.IncompleteReadError: If the stream ends mid-command, including partway through
             a line.
     """
+    if len(first_line) > max_size:
+        raise CommandTooLargeError(f"command exceeds {max_size} bytes")
     buf = bytearray(first_line)
     line = first_line
     while (literal := literal_at_end(line)) is not None:

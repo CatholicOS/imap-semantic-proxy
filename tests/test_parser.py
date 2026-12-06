@@ -184,6 +184,84 @@ def test_esearch_return_passes_through_stripped() -> None:
     assert result == PassThrough(b'a1 UID SEARCH RETURN (MIN COUNT) TEXT "query"\r\n')
 
 
+def test_bracket_in_search_value_is_not_a_section() -> None:
+    result = classify_search(b"a1 SEARCH TEXT ~[draft SEEN\r\n")
+    assert isinstance(result, SemanticSearch)
+    assert result.query == "[draft"
+    assert result.fallback == b"a1 SEARCH TEXT [draft SEEN\r\n"
+
+
+def test_deep_nesting_passes_through() -> None:
+    data = b"a1 SEARCH " + b"(" * 5000 + b'TEXT "~x"' + b")" * 5000 + b"\r\n"
+    assert classify_search(data) == PassThrough(data)
+    with pytest.raises(ParseError):
+        tokenize(data)
+
+
+def test_nesting_within_limit_is_parsed() -> None:
+    data = b"a1 SEARCH " + b"(" * 60 + b'TEXT "~x"' + b")" * 60 + b"\r\n"
+    result = classify_search(data)
+    assert isinstance(result, SemanticSearch)
+    assert result.query == "x"
+
+
+def test_charset_only_in_option_prefix() -> None:
+    result = classify_search(b'a1 SEARCH HEADER CHARSET "~x"\r\n')
+    assert isinstance(result, SemanticSearch)
+    assert result.query == "x"
+    assert result.fallback == b'a1 SEARCH HEADER CHARSET "x"\r\n'
+    result = classify_search(b'a1 SEARCH RETURN (COUNT) CHARSET UTF-8 TEXT "~x"\r\n')
+    assert result == PassThrough(b'a1 SEARCH RETURN (COUNT) CHARSET UTF-8 TEXT "x"\r\n')
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"a1 SEARCH KEYWORD ~review\r\n",
+        b"a1 SEARCH UNKEYWORD ~review TEXT plain\r\n",
+        b'a1 SEARCH X-GM-RAW "~x"\r\n',  # unknown key: operands unknown, so no trigger
+    ],
+)
+def test_non_text_operands_do_not_trigger(data: bytes) -> None:
+    assert classify_search(data) == PassThrough(data)
+
+
+def test_flag_operand_kept_when_text_triggers() -> None:
+    result = classify_search(b'a1 SEARCH KEYWORD ~review TEXT "~x"\r\n')
+    assert isinstance(result, SemanticSearch)
+    assert result.fallback == b'a1 SEARCH KEYWORD ~review TEXT "x"\r\n'
+
+
+def test_query_decoded_with_declared_charset() -> None:
+    data = b"a1 SEARCH CHARSET ISO-8859-1 TEXT {5}\r\n~caf\xe9\r\n"
+    result = classify_search(data)
+    assert isinstance(result, SemanticSearch)
+    assert result.query == "café"
+    assert result.fallback == b"a1 SEARCH CHARSET ISO-8859-1 TEXT {4+}\r\ncaf\xe9\r\n"
+
+
+@pytest.mark.parametrize("charset", [b"X-UNKNOWN", b"BASE64", b"UTF-8"])
+def test_undecodable_query_falls_back(charset: bytes) -> None:
+    data = b"a1 SEARCH CHARSET %s TEXT {5}\r\n~caf\xe9\r\n" % charset
+    assert classify_search(data) == PassThrough(
+        b"a1 SEARCH CHARSET %s TEXT {4+}\r\ncaf\xe9\r\n" % charset
+    )
+
+
+def test_quoted_value_starting_with_brace_triggers() -> None:
+    result = classify_search(b'a1 SEARCH TEXT "~{draft"\r\n')
+    assert isinstance(result, SemanticSearch)
+    assert result.query == "{draft"
+    result = classify_search(b"a1 SEARCH TEXT ~{draft\r\n")
+    assert isinstance(result, SemanticSearch)
+    assert result.query == "{draft"
+
+
+def test_fallback_keeps_whitespace() -> None:
+    result = classify_search(b'a1 SEARCH RETURN (COUNT) TEXT "~ invoice"\r\n')
+    assert result == PassThrough(b'a1 SEARCH RETURN (COUNT) TEXT " invoice"\r\n')
+
+
 # -- stream reading / pipelining -------------------------------------------------------------
 
 
@@ -257,6 +335,19 @@ def test_non_ascii_tag_passes_through() -> None:
     with pytest.raises(ParseError):
         parse_command(data)
     assert classify_search(data) == PassThrough(data)
+
+
+async def test_read_command_first_line_too_large() -> None:
+    with pytest.raises(CommandTooLargeError):
+        await read_command(reader_with(b""), b"a NOOP\r\n", on_continuation=_noop, max_size=7)
+    assert await read_command(reader_with(b""), b"a NOOP\r\n", on_continuation=_noop, max_size=8)
+
+
+async def test_read_command_ignores_brace_inside_atom() -> None:
+    r = reader_with(b"b NOOP\r\n")
+    cmd = await read_command(r, b"a SEARCH x{3}\r\n", on_continuation=_noop)
+    assert cmd == b"a SEARCH x{3}\r\n"
+    assert await r.readline() == b"b NOOP\r\n"
 
 
 async def _noop() -> None:

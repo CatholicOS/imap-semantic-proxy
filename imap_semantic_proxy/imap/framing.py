@@ -15,7 +15,8 @@ from dataclasses import dataclass
 
 __all__ = ["LineTooLongError", "LiteralSpec", "command_head", "literal_at_end", "read_line"]
 
-_LITERAL_RE = re.compile(rb"~?\{(\d{1,19})([+-]?)\}\r?\n\Z")
+# A literal marker is a token of its own: it starts the line or follows a space or "(".
+_LITERAL_RE = re.compile(rb"(?:^|(?<=[ (]))~?\{(\d{1,19})([+-]?)\}\r?\n\Z")
 
 
 class LineTooLongError(ValueError):
