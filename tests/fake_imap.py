@@ -185,18 +185,23 @@ class _Session:
         if not line:
             return None
         buf = bytearray(line)
+        too_big = False
         while m := _LITERAL_RE.search(line):
             n = int(m.group(1))
-            if not m.group(2):
-                tag = bytes(buf).split(b" ", 2)
-                if tag[1].upper() == b"APPEND" and n > self.server.max_append:
+            if n > self.server.max_append and bytes(buf).split(b" ", 2)[1].upper() == b"APPEND":
+                if not m.group(2):
+                    # Refuse before the client sends the synchronizing literal.
                     return bytes(buf) + b"\x00TOOBIG"
+                # A non-synchronizing literal is already on its way: consume the whole
+                # command, then refuse it.
+                too_big = True
+            elif not m.group(2):
                 self.send(b"+ Ready for literal data\r\n")
                 await self.w.drain()
             buf += await self.r.readexactly(n)
             line = await self.r.readline()
             buf += line
-        return bytes(buf)
+        return bytes(buf) + b"\x00TOOBIG" if too_big else bytes(buf)
 
     async def run(self) -> None:
         self.send(f"* OK [CAPABILITY {self.server.capabilities}] Fake Dovecot ready.\r\n")
@@ -305,11 +310,25 @@ class _Session:
 
     async def cmd_close(self, tag: str, args: list, uid: bool) -> None:
         if self._need_selected(tag):
+            assert self.selected is not None
+            if not self.read_only:
+                # CLOSE expunges silently: no untagged EXPUNGE responses (RFC 3501 6.4.2).
+                self.selected.messages = [
+                    m for m in self.selected.messages if "\\Deleted" not in m.flags
+                ]
             self.selected = None
             self.send(f"{tag} OK Close completed.\r\n")
 
     async def cmd_unselect(self, tag: str, args: list, uid: bool) -> None:
-        await self.cmd_close(tag, args, uid)
+        if self._need_selected(tag):
+            self.selected = None
+            self.send(f"{tag} OK Unselect completed.\r\n")
+
+    def _need_writable(self, tag: str) -> bool:
+        if self.read_only:
+            self.send(f"{tag} NO [READ-ONLY] Mailbox is read-only.\r\n")
+            return False
+        return True
 
     def _resolve(self, spec: bytes, uid: bool) -> list[tuple[int, Message]]:
         assert self.selected is not None
@@ -382,7 +401,7 @@ class _Session:
         )
 
     async def cmd_store(self, tag: str, args: list, uid: bool) -> None:
-        if not self._need_selected(tag):
+        if not self._need_selected(tag) or not self._need_writable(tag):
             return
         action = args[1].upper()
         flags = {f.decode() for f in (args[2] if isinstance(args[2], list) else [args[2]])}
@@ -400,7 +419,7 @@ class _Session:
         self.send(f"{tag} OK Store completed.\r\n")
 
     async def cmd_expunge(self, tag: str, args: list, uid: bool) -> None:
-        if not self._need_selected(tag):
+        if not self._need_selected(tag) or not self._need_writable(tag):
             return
         assert self.selected is not None
         seq = 1

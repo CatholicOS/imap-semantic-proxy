@@ -82,10 +82,15 @@ class ImapClient:
         await self.send(tag.encode() + b" " + prefix + b" " + marker + b"\r\n")
         responses: list[bytes] = []
         if sync:
-            resp = await self.read_response()
-            responses.append(resp)
-            if not resp.startswith(b"+"):
-                return responses  # rejected before the literal was sent
+            # Untagged data or other commands' completions may arrive first; only "+" or this
+            # command's own completion decides whether the literal is sent.
+            while True:
+                resp = await self.read_response()
+                responses.append(resp)
+                if resp.startswith(b"+"):
+                    break
+                if resp.startswith(tag.encode() + b" "):
+                    return responses  # rejected before the literal was sent
         await self.send(literal + suffix + b"\r\n")
         responses.extend(await self.until_tagged(tag))
         return responses

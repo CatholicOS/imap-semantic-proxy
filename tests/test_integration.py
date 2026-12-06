@@ -175,6 +175,37 @@ async def test_rejected_synchronizing_literal(
     await c.close()
 
 
+async def test_rejected_non_synchronizing_literal(
+    fake: FakeImapServer, proxy: ProxyServer, ca: trustme.CA
+) -> None:
+    fake.max_append = 10
+    c = await via_proxy(proxy, ca)
+    await c.command("a1", "LOGIN alice@example.com secret")
+    resp = await c.command_with_literal("a2", b"APPEND INBOX", b"x" * 100, sync=False)
+    assert resp[-1].startswith(b"a2 NO [TOOBIG]")
+    assert len(fake.mailboxes["INBOX"].messages) == 3
+    # The literal bytes were consumed, so the next command is read as a command.
+    assert (await c.command("a3", "NOOP"))[-1].startswith(b"a3 OK")
+    await c.close()
+
+
+async def test_close_expunges_only_writable_mailbox(
+    fake: FakeImapServer, proxy: ProxyServer, ca: trustme.CA
+) -> None:
+    c = await via_proxy(proxy, ca)
+    await c.command("a1", "LOGIN alice@example.com secret")
+    await c.command("a2", "EXAMINE INBOX")
+    resp = await c.command("a3", "STORE 1 +FLAGS (\\Deleted)")
+    assert resp[-1].startswith(b"a3 NO [READ-ONLY]")
+    assert (await c.command("a4", "EXPUNGE"))[-1].startswith(b"a4 NO [READ-ONLY]")
+    await c.command("a5", "SELECT INBOX")
+    await c.command("a6", "STORE 1 +FLAGS.SILENT (\\Deleted)")
+    resp = await c.command("a7", "CLOSE")
+    assert resp == [b"a7 OK Close completed.\r\n"]  # no untagged EXPUNGE
+    assert len(fake.mailboxes["INBOX"].messages) == 2
+    await c.close()
+
+
 async def test_concurrent_sessions(
     fake: FakeImapServer, proxy: ProxyServer, ca: trustme.CA
 ) -> None:

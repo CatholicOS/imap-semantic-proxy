@@ -27,8 +27,9 @@ pytest
 
 - **Transparency.** Scripted sessions shaped like Thunderbird and FairEmail run once directly
   against the fake server and once through the proxy. The client must receive byte-identical
-  transcripts. The sessions cover login, folder list, fetch, append ("send" stores to Sent),
-  IDLE, flag changes, expunge and pipelined commands.
+  transcripts. The sessions cover login, folder list, fetch, APPEND to INBOX, IDLE, flag
+  changes, expunge and pipelined commands. Sending through SMTP and the copy saved to *Sent*
+  are checked by hand (see below).
 - **No message corruption.** A 5 MiB binary message goes up with APPEND and back down with
   FETCH. Its contents include literal-looking `{12}\r\n` text.
 - **Robustness.** The session keeps working after the server refuses a synchronizing literal
