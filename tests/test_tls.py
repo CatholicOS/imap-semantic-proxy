@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import logging
 import ssl
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -778,3 +781,47 @@ async def test_login_sync_literal_in_continuation_closes_connection(
     finally:
         await proxy.close()
         await up.stop()
+
+
+# -- session closed while a STARTTLS handshake is pending (connection.py) ---------------------
+
+
+async def test_close_during_starttls_handshake_is_clean(
+    ca: trustme.CA, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Closing a session whose STARTTLS handshake is still pending ends it quietly.
+
+    Regression: when the transport is closed locally mid-handshake (here by server shutdown),
+    ``loop.start_tls()`` returns ``None`` instead of raising, and ``StreamWriter.start_tls()``
+    then fails with ``AttributeError``. The session was logged as a relay error, and the
+    writer, left without a transport, raised again when it was garbage-collected; closing the
+    session also stalled until the close timeout.
+    """
+    up = CapUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path)
+    config = with_tls(make_config(up.port), cert, key, starttls=True)
+    proxy = await start_proxy(config, ServerTLS(cert, key))
+    unraisable: list[sys.UnraisableHookArgs] = []
+    previous_hook = sys.unraisablehook
+    sys.unraisablehook = unraisable.append
+    try:
+        with caplog.at_level(logging.DEBUG, logger="imap_semantic_proxy"):
+            r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+            await r.readline()  # greeting
+            assert (await command(r, w, b"a1", b"STARTTLS"))[-1].startswith(b"a1 OK")
+            # The client never starts the handshake; shut down while the proxy waits for it.
+            await asyncio.sleep(0.05)
+            # Well under the 5 s close timeout: the session must not wait for a close that the
+            # TLS layer never reports.
+            await asyncio.wait_for(proxy.close(), 2)
+            w.close()
+            del r, w
+            gc.collect()
+    finally:
+        sys.unraisablehook = previous_hook
+        await proxy.close()
+        await up.stop()
+    errors = [rec for rec in caplog.records if rec.levelno >= logging.ERROR]
+    assert errors == [], [rec.getMessage() for rec in errors]
+    assert unraisable == [], [repr(u.exc_value) for u in unraisable]

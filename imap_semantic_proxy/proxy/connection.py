@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from imap_semantic_proxy.config import Config
 from imap_semantic_proxy.imap.capability import CapabilityPolicy, rewrite_capabilities
 from imap_semantic_proxy.imap.framing import command_head, literal_at_end, read_line
+from imap_semantic_proxy.proxy.tls import upgrade_to_tls
 
 __all__ = ["Connection", "Endpoint"]
 
@@ -376,9 +377,10 @@ class Connection:
                 logger.warning("conn=%d data pipelined after STARTTLS OK; closing", self.id)
                 raise _ClosedError
             try:
-                await self.client.writer.start_tls(
+                await upgrade_to_tls(
+                    self.client.writer,
                     self._starttls_context(),
-                    ssl_handshake_timeout=self.config.proxy.connection_timeout_s,
+                    handshake_timeout=self.config.proxy.connection_timeout_s,
                 )
             except (OSError, ssl.SSLError, TimeoutError) as exc:
                 logger.info("conn=%d STARTTLS handshake failed: %s", self.id, exc)

@@ -10,7 +10,7 @@ import ssl
 
 from imap_semantic_proxy.config import Config
 from imap_semantic_proxy.proxy.connection import Connection
-from imap_semantic_proxy.proxy.tls import ServerTLS, build_upstream_context
+from imap_semantic_proxy.proxy.tls import ServerTLS, build_upstream_context, upgrade_to_tls
 
 __all__ = ["ProxyServer", "run"]
 
@@ -140,9 +140,10 @@ class ProxyServer:
                 assert self.tls is not None
                 self._pending += 1
                 try:
-                    await writer.start_tls(
+                    await upgrade_to_tls(
+                        writer,
                         self.tls.context,
-                        ssl_handshake_timeout=self.config.proxy.connection_timeout_s,
+                        handshake_timeout=self.config.proxy.connection_timeout_s,
                     )
                 except (OSError, ssl.SSLError, TimeoutError) as exc:
                     logger.debug("implicit TLS handshake failed: %s", exc)

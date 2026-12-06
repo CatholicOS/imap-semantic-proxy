@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import ssl
 from pathlib import Path
 
 from imap_semantic_proxy.config import Config, UpstreamConfig
 
-__all__ = ["ServerTLS", "build_upstream_context"]
+__all__ = ["ServerTLS", "build_upstream_context", "upgrade_to_tls"]
 
 logger = logging.getLogger(__name__)
 
@@ -104,3 +105,41 @@ def build_upstream_context(upstream: UpstreamConfig) -> ssl.SSLContext | None:
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     return ctx
+
+
+async def upgrade_to_tls(
+    writer: asyncio.StreamWriter, context: ssl.SSLContext, *, handshake_timeout: float
+) -> None:
+    """Upgrade an accepted connection to TLS, acting as the server side of the handshake.
+
+    Wraps :meth:`asyncio.StreamWriter.start_tls` to turn one failure mode into an ordinary
+    connection error. If the transport is closed locally while the handshake is pending (for
+    example by server shutdown), ``loop.start_tls()`` returns ``None`` instead of raising, and
+    ``StreamWriter.start_tls()`` fails with ``AttributeError`` after it has already cleared the
+    writer's transport. The TLS layer also never reports the lost connection to the stream
+    protocol, so ``writer.wait_closed()`` would wait forever. The original transport, which is
+    closed by then, is put back so that ``writer.close()`` and the writer's finalizer keep
+    working, and the stream protocol is told that the connection was lost.
+
+    Args:
+        writer: The writer of the connection to upgrade.
+        context: The server TLS context.
+        handshake_timeout: Seconds to allow for the handshake.
+
+    Raises:
+        ConnectionResetError: The connection was closed before the handshake completed.
+        OSError: A network error occurred during the handshake.
+        ssl.SSLError: The handshake failed.
+        TimeoutError: The handshake did not complete in time.
+    """
+    transport = writer.transport
+    try:
+        await writer.start_tls(context, ssl_handshake_timeout=handshake_timeout)
+    except AttributeError:
+        if writer.transport is not None:
+            raise
+        writer._transport = transport  # type: ignore[attr-defined]
+        # The TLS layer swallowed connection_lost; deliver it so that wait_closed() returns
+        # and pending reads see EOF.
+        writer._protocol.connection_lost(None)  # type: ignore[attr-defined]
+        raise ConnectionResetError("connection closed during TLS handshake") from None
