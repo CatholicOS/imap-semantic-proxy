@@ -13,7 +13,7 @@ import pytest
 from imap_semantic_proxy.imap.response import search_response, tagged
 from imap_semantic_proxy.proxy.server import ProxyServer
 from imap_semantic_proxy.semantic.client import SemanticClient
-from tests.fake_imap import FakeImapServer, make_message
+from tests.fake_imap import FakeImapServer, _Session, make_message
 from tests.helpers import make_config, start_proxy
 from tests.imap_client import ImapClient
 
@@ -253,4 +253,76 @@ async def test_upstream_traffic_continues_after_semantic(
         fetched = await c.command(f"f{i}", "UID FETCH 1 (BODY.PEEK[])")
         assert b"Rerum novarum" in fetched[0]
     await c.command("z", "LOGOUT")
+    await c.close()
+
+
+async def test_fallback_waits_for_timed_out_lookup(
+    fake: FakeImapServer, api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Dovecot answers the proxy's UID lookup late, after the fallback SEARCH that follows it.
+    original = _Session.cmd_search
+
+    async def slow_lookup(self: _Session, tag: str, args: list, uid: bool) -> None:
+        if not tag.startswith("isp"):
+            await original(self, tag, args, uid)
+            return
+
+        async def later() -> None:
+            await asyncio.sleep(0.5)
+            await original(self, tag, args, uid)
+            await self.w.drain()
+
+        tasks.add(asyncio.create_task(later()))
+
+    tasks: set[asyncio.Task[None]] = set()
+    monkeypatch.setattr(_Session, "cmd_search", slow_lookup)
+    proxy = await start_proxy(
+        make_config(fake.port, connection_timeout_s=0.2), semantic=api.client()
+    )
+    try:
+        api.results = hits(("INBOX", 2))
+        c = await session(proxy)
+        resp = await c.command("a1", 'UID SEARCH TEXT "~labour"')
+        # The fallback's own result reaches the client; the lookup's late one does not.
+        assert resp == [b"* SEARCH 1 4\r\n", b"a1 OK Search completed.\r\n"]
+        assert (await c.command("n", "NOOP")) == [b"n OK NOOP completed.\r\n"]
+        await c.close()
+    finally:
+        await proxy.close()
+        await asyncio.gather(*tasks)
+
+
+async def test_slow_search_literal_counts_as_activity(fake: FakeImapServer, api: MockApi) -> None:
+    proxy = await start_proxy(make_config(fake.port, idle_timeout_s=0.5), semantic=api.client())
+    try:
+        api.results = hits(("INBOX", 3))
+        c = await session(proxy)
+        query = b"~cura della casa comune"
+        await c.send(b"a1 UID SEARCH TEXT {%d}\r\n" % len(query))
+        assert (await c.read_response()).startswith(b"+")
+        # Sent over about 1.4 s, well past the idle timeout, but never idle for long.
+        for i in range(0, len(query), 4):
+            await asyncio.sleep(0.2)
+            await c.send(query[i : i + 4])
+        await asyncio.sleep(0.2)
+        await c.send(b"\r\n")
+        assert await c.until_tagged("a1") == [
+            b"* SEARCH 3\r\n",
+            b"a1 OK SEARCH completed (semantic)\r\n",
+        ]
+        await c.close()
+    finally:
+        await proxy.close()
+
+
+async def test_semantic_search_with_reused_tag_falls_back(
+    fake: FakeImapServer, api: MockApi, proxy: ProxyServer
+) -> None:
+    api.results = hits(("INBOX", 3))
+    c = await session(proxy)
+    await c.send(b'x NOOP\r\nx UID SEARCH TEXT "~labour"\r\n')
+    await c.until_tagged("x")
+    resp = await c.until_tagged("x")
+    assert resp[-1] == b"x OK Search completed.\r\n"
+    assert api.requests == []
     await c.close()

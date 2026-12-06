@@ -27,6 +27,8 @@ from dataclasses import dataclass
 
 from imap_semantic_proxy.imap.framing import LineTooLongError, literal_at_end, read_line
 
+_LITERAL_CHUNK = 64 * 1024
+
 __all__ = [
     "Atom",
     "Command",
@@ -501,6 +503,7 @@ async def read_command(
     *,
     on_continuation: Callable[[], Awaitable[None]],
     max_size: int = 1024 * 1024,
+    on_progress: Callable[[], None] | None = None,
 ) -> bytes:
     """Read the rest of a command whose first line has already been read.
 
@@ -513,6 +516,8 @@ async def read_command(
         first_line: The command's first line, including CRLF.
         on_continuation: Called before each synchronizing literal is read.
         max_size: Upper bound on the complete command size.
+        on_progress: Called as each part of a literal or of a following line arrives, so a
+            slow but active upload can count as activity.
 
     Returns:
         The complete command bytes, literals inline.
@@ -532,9 +537,17 @@ async def read_command(
             raise CommandTooLargeError(f"command exceeds {max_size} bytes")
         if literal.synchronizing:
             await on_continuation()
-        buf += await reader.readexactly(literal.size)
+        remaining = literal.size
+        while remaining:
+            chunk = await reader.read(min(remaining, _LITERAL_CHUNK))
+            if not chunk:
+                raise asyncio.IncompleteReadError(bytes(buf), None)
+            buf += chunk
+            remaining -= len(chunk)
+            if on_progress is not None:
+                on_progress()
         try:
-            line = await read_line(reader, max_size - len(buf))
+            line = await read_line(reader, max_size - len(buf), on_progress=on_progress)
         except LineTooLongError:
             raise CommandTooLargeError(f"command exceeds {max_size} bytes") from None
         buf += line

@@ -409,6 +409,7 @@ class Connection:
                 line,
                 on_continuation=self._send_continuation,
                 max_size=_MAX_SEARCH_COMMAND,
+                on_progress=self._activity.touch,
             )
         except CommandTooLargeError:
             logger.warning("conn=%d SEARCH command too large; closing", self.id)
@@ -419,6 +420,8 @@ class Connection:
         if isinstance(result, PassThrough):
             await self._send_upstream(tag, result.raw)
             return
+        # Not forwarded, but a reused outstanding tag still makes the session state unsafe.
+        self.state.on_local(tag)
         try:
             numbers = await self._semantic_numbers(result)
         except SemanticSearchError as exc:
@@ -491,8 +494,16 @@ class Connection:
             await self.client.writer.drain()
 
     async def _send_upstream(self, tag: str, data: bytes) -> None:
-        """Forward a complete command the proxy has already read (no sync literals)."""
+        """Forward a complete command the proxy has already read (no sync literals).
+
+        Every command sent this way is a SEARCH. While one of the proxy's own lookups is still
+        outstanding (it timed out but Dovecot has not answered), its ``* SEARCH`` responses
+        cannot be told apart from this command's, so the command waits for it to complete.
+        """
         assert self.upstream is not None
+        internal = self._internal
+        if internal is not None:
+            await asyncio.shield(internal.done)
         self._expect(tag)
         self.state.on_untracked(tag)
         self.upstream.writer.write(data)
