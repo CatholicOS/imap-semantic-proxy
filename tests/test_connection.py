@@ -121,6 +121,29 @@ async def test_idle_timeout(echo_upstream: Upstream) -> None:
         await proxy.close()
 
 
+async def test_idle_timeout_mid_literal_closes_without_bye() -> None:
+    """A BYE written inside a partly forwarded literal would be read as literal data."""
+
+    async def stalled_literal(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        w.write(b"* OK ready\r\n* 1 FETCH (BODY[] {100}\r\n" + b"y" * 10)
+        await w.drain()
+        await r.read()  # never sends the other 90 bytes
+
+    up = Upstream(stalled_literal)
+    port = await up.start()
+    proxy = await start_proxy(make_config(port, idle_timeout_s=0.3))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        assert await r.readline() == b"* OK ready\r\n"
+        assert await r.readline() == b"* 1 FETCH (BODY[] {100}\r\n"
+        rest = await asyncio.wait_for(r.read(), 2)
+        assert rest == b"y" * 10
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
 async def test_max_connections(echo_upstream: Upstream) -> None:
     assert echo_upstream.server is not None
     port = echo_upstream.server.sockets[0].getsockname()[1]

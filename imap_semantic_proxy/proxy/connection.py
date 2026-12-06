@@ -134,6 +134,8 @@ class Connection:
         # tagged response whose tag matches this should trigger rejection; unrelated
         # completions and untagged responses must be forwarded normally.
         self._sync_literal_tag: str | None = None
+        # Whether a response from upstream has been only partly forwarded to the client.
+        self._response_open = False
 
     @property
     def peer(self) -> str:
@@ -226,13 +228,14 @@ class Connection:
             asyncio.create_task(self._client_to_upstream()),
             asyncio.create_task(self._upstream_to_client()),
         ]
+        idle = False
         try:
             async with asyncio.timeout(self.config.proxy.idle_timeout_s) as timeout:
                 self._activity.timeout = timeout
                 await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         except TimeoutError:
             logger.info("conn=%d idle timeout", self.id)
-            await self._send_bye(b"* BYE Idle timeout\r\n")
+            idle = True
         finally:
             self._activity.timeout = None
             for task in tasks:
@@ -240,6 +243,13 @@ class Connection:
             for result in await asyncio.gather(*tasks, return_exceptions=True):
                 if isinstance(result, Exception):
                     logger.error("conn=%d relay error: %r", self.id, result)
+        if idle:
+            # Say goodbye only between responses: inside a partly forwarded response (such
+            # as an incomplete literal) the client would read the BYE as part of it.
+            if self._response_open:
+                logger.debug("conn=%d idle inside a response; closing without BYE", self.id)
+            else:
+                await self._send_bye(b"* BYE Idle timeout\r\n")
 
     # -- client -> upstream ---------------------------------------------------------------
 
@@ -417,7 +427,10 @@ class Connection:
             while line:
                 self._count_out(line)
                 async with self._client_lock:
+                    # Stays set if forwarding is interrupted part-way through the response.
+                    self._response_open = True
                     await self._forward_response(reader, line)
+                    self._response_open = False
                 line = await read_line(reader)
         except (ConnectionError, ssl.SSLError, OSError, asyncio.IncompleteReadError) as exc:
             logger.debug("conn=%d upstream stream ended: %r", self.id, exc)
