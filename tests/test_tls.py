@@ -432,6 +432,31 @@ async def test_malformed_line_before_starttls_replied_locally(
         await up.stop()
 
 
+async def test_malformed_tag_login_before_starttls_not_forwarded(
+    ca: trustme.CA, tmp_path: Path
+) -> None:
+    """A LOGIN whose tag holds an invalid character must not bypass the pre-TLS refusal."""
+    up = CapUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path)
+    config = with_tls(make_config(up.port), cert, key, starttls=True)
+    proxy = await start_proxy(config, ServerTLS(cert, key))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        w.write(b't"1 LOGIN user pass\r\n')
+        await w.drain()
+        resp = await asyncio.wait_for(r.readline(), 2)
+        assert resp.startswith(b"* BAD")
+        # The session stays usable and the credentials never reached upstream.
+        assert (await command(r, w, b"a2", b"NOOP"))[-1].startswith(b"a2 OK")
+        assert all(b"LOGIN" not in line for line in up.received)
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
 # -- LOGIN with non-synchronizing literal (connection.py) -------------------------------------
 
 
@@ -457,8 +482,12 @@ async def test_login_nonsync_literal_framing_preserved(ca: trustme.CA, tmp_path:
             f"Got untagged response instead of tagged refusal: {resp!r}"
         )
         assert b"NO" in resp or b"BAD" in resp
-        # Proxy must still be alive: attempt STARTTLS to verify framing is intact.
-        assert (await command(r, w, b"a2", b"STARTTLS"))[-1].startswith(b"a2 OK")
+        # Proxy must still be alive: attempt STARTTLS to verify framing is intact.  No
+        # untagged response may precede the tagged OK (a stray "* BAD" would mean the
+        # trailing CRLF after the literal was misread as a new command).
+        starttls = await command(r, w, b"a2", b"STARTTLS")
+        assert len(starttls) == 1, f"stray response after refused LOGIN: {starttls!r}"
+        assert starttls[0].startswith(b"a2 OK")
         # "secret\n" bytes were part of the literal — they must NOT reach upstream.
         assert all(b"secret" not in line for line in up.received)
         w.close()
