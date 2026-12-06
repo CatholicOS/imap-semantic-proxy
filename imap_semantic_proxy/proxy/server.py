@@ -37,9 +37,15 @@ class ProxyServer:
             config: The proxy configuration.
             tls: Client-facing TLS. With ``config.listen.tls.starttls`` the listener is plain
                 text and the context is used for ``STARTTLS``; otherwise TLS is implicit.
+                When omitted, it is built from ``config.listen.tls``, so a configured
+                certificate is never ignored.
+
+        Raises:
+            OSError: If a configured certificate or key cannot be read.
+            ssl.SSLError: If a configured certificate or key is invalid.
         """
         self.config = config
-        self.tls = tls
+        self.tls = tls if tls is not None else ServerTLS.from_config(config)
         self.connections = set()
         self._upstream_context = build_upstream_context(config.upstream)
         self._server: asyncio.Server | None = None
@@ -187,7 +193,7 @@ async def run(config: Config) -> None:
     Args:
         config: The proxy configuration.
     """
-    server = ProxyServer(config, ServerTLS.from_config(config))
+    server = ProxyServer(config)
     await server.start()
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()

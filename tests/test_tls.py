@@ -825,3 +825,47 @@ async def test_close_during_starttls_handshake_is_clean(
     errors = [rec for rec in caplog.records if rec.levelno >= logging.ERROR]
     assert errors == [], [rec.getMessage() for rec in errors]
     assert unraisable == [], [repr(u.exc_value) for u in unraisable]
+
+
+# -- server built from configuration alone (server.py) ----------------------------------------
+
+
+async def test_server_without_explicit_tls_enforces_starttls_from_config(
+    ca: trustme.CA, tmp_path: Path
+) -> None:
+    """``ProxyServer(config)`` must honour ``listen.tls.starttls`` without a ``ServerTLS``."""
+    up = CapUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path)
+    proxy = await start_proxy(with_tls(make_config(up.port), cert, key, starttls=True))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        greeting = await r.readline()
+        assert b"STARTTLS" in greeting
+        assert b"LOGINDISABLED" in greeting
+        refused = await command(r, w, b"a1", b"LOGIN user pass")
+        assert refused[-1].startswith(b"a1 NO [PRIVACYREQUIRED]")
+        assert up.received == []
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+async def test_server_without_explicit_tls_uses_implicit_tls_from_config(
+    ca: trustme.CA, tmp_path: Path
+) -> None:
+    """``ProxyServer(config)`` with a certificate configured must not listen in plain text."""
+    up = CapUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path)
+    proxy = await start_proxy(with_tls(make_config(up.port), cert, key))
+    try:
+        r, w = await asyncio.open_connection(
+            "127.0.0.1", proxy.port, ssl=client_context(ca), server_hostname="localhost"
+        )
+        assert (await r.readline()).startswith(b"* OK")
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
