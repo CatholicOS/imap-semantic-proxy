@@ -191,6 +191,17 @@ class SessionState:
         if self._claim_tag(tag):
             self._pending[tag] = _Pending(kind="OTHER")
 
+    def on_local(self, tag: str) -> None:
+        """Check the tag of a command the proxy answers itself, without forwarding it.
+
+        A tag reused while still outstanding desynchronizes the session, as for forwarded
+        commands. Nothing is recorded otherwise, since Dovecot will not complete the tag.
+
+        Args:
+            tag: The command's tag.
+        """
+        self._claim_tag(tag)
+
     def _claim_tag(self, tag: str) -> bool:
         if tag in self._pending:
             self._desynchronize(f"tag {tag!r} reused while still outstanding")

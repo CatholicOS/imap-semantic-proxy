@@ -27,6 +27,8 @@ from dataclasses import dataclass
 
 from imap_semantic_proxy.imap.framing import LineTooLongError, literal_at_end, read_line
 
+_LITERAL_CHUNK = 64 * 1024
+
 __all__ = [
     "Atom",
     "Command",
@@ -120,12 +122,17 @@ class SemanticSearch:
             (answer with sequence numbers).
         fallback: The same command with every ``~`` prefix removed, ready to forward upstream
             if the semantic search fails.
+        charset: The command's ``CHARSET`` argument in wire form, or ``b""`` if it has none.
+        filters: The command's other search criteria in wire form (``b""`` if none). Matches
+            must satisfy them as well as the semantic query.
     """
 
     tag: str
     query: str
     uid_mode: bool
     fallback: bytes
+    charset: bytes = b""
+    filters: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -396,7 +403,11 @@ def classify_search(data: bytes) -> SemanticSearch | PassThrough:
         return PassThrough(to_nonsync_literals(data))
     strip = {id(tok) for tok in triggers}
     fallback = _render_command(cmd, args[:start] + tuple(_strip(t, strip) for t in args[start:]))
-    raw = _string_value(triggers[0])
+    split = _split_semantic(args[start:], {id(tok) for tok in triggers})
+    if split is None:
+        return PassThrough(fallback)
+    trigger, filters = split
+    raw = _string_value(trigger)
     assert raw is not None
     try:
         # str.decode accepts text encodings only (not codecs such as base64 or zlib).
@@ -406,7 +417,12 @@ def classify_search(data: bytes) -> SemanticSearch | PassThrough:
     if has_return or not text:
         return PassThrough(fallback)
     return SemanticSearch(
-        tag=cmd.tag, query=text, uid_mode=cmd.name == "UID SEARCH", fallback=fallback
+        tag=cmd.tag,
+        query=text,
+        uid_mode=cmd.name == "UID SEARCH",
+        fallback=fallback,
+        charset=render_tokens(args[start - 1 : start]) if charset is not None else b"",
+        filters=render_tokens(filters),
     )
 
 
@@ -464,6 +480,119 @@ def _text_operands(tokens: tuple[Token, ...]) -> Iterator[Token]:
         return
 
 
+@dataclass(frozen=True)
+class _Criterion:
+    """What :func:`_criterion` learned about one search key and its operands."""
+
+    semantic: bool  # a ``~`` trigger, or an OR / parenthesized tree of triggers, one query
+    triggered: bool  # contains a ``~`` trigger somewhere
+    first: Token | None  # the first trigger operand, if ``semantic``
+
+
+_MAX_CRITERION_DEPTH = MAX_NESTING
+
+
+def _criterion(
+    tokens: tuple[Token, ...], i: int, triggers: set[int], depth: int = 0
+) -> tuple[_Criterion, int] | None:
+    """Parse the search key at ``tokens[i]``. Returns it and the index after it, or ``None``.
+
+    ``None`` means the key is unknown or malformed, or nests too deeply.
+    """
+    if i >= len(tokens) or depth > _MAX_CRITERION_DEPTH:
+        return None
+    tok = tokens[i]
+    if isinstance(tok, ParenList):
+        parts: list[_Criterion] = []
+        j = 0
+        while j < len(tok.items):
+            parsed = _criterion(tok.items, j, triggers, depth + 1)
+            if parsed is None:
+                return None
+            part, j = parsed
+            parts.append(part)
+        if len(parts) == 1:
+            return parts[0], i + 1
+        return _Criterion(False, any(p.triggered for p in parts), None), i + 1
+    if not isinstance(tok, Atom):
+        return None
+    key = tok.value.upper()
+    if key == b"NOT":
+        parsed = _criterion(tokens, i + 1, triggers, depth + 1)
+        if parsed is None:
+            return None
+        inner, j = parsed
+        return _Criterion(False, inner.triggered, None), j
+    if key == b"OR":
+        left = _criterion(tokens, i + 1, triggers, depth + 1)
+        if left is None:
+            return None
+        right = _criterion(tokens, left[1], triggers, depth + 1)
+        if right is None:
+            return None
+        a, b = left[0], right[0]
+        # The same query over several fields; different queries cannot be answered as one.
+        semantic = (
+            a.semantic
+            and b.semantic
+            and a.first is not None
+            and b.first is not None
+            and _string_value(a.first) == _string_value(b.first)
+        )
+        return _Criterion(semantic, a.triggered or b.triggered, a.first if semantic else None), (
+            right[1]
+        )
+    if key in _NO_OPERAND_KEYS or _SEQUENCE_SET_RE.fullmatch(key):
+        return _Criterion(False, False, None), i + 1
+    operand_at = i + 2 if key == b"HEADER" else i + 1
+    if operand_at >= len(tokens):
+        return None
+    if key in _TEXT_KEYS or key == b"HEADER":
+        operand = tokens[operand_at]
+        hit = id(operand) in triggers
+        return _Criterion(hit, hit, operand if hit else None), operand_at + 1
+    if key in _OTHER_ONE_OPERAND_KEYS:
+        return _Criterion(False, False, None), operand_at + 1
+    return None
+
+
+def _split_semantic(
+    tokens: tuple[Token, ...], triggers: set[int]
+) -> tuple[Token, tuple[Token, ...]] | None:
+    """Split search criteria into the semantic query and the criteria that filter it.
+
+    The criteria are ANDed together. Exactly one of them must be semantic: a ``~`` trigger,
+    or an OR / parenthesized tree of nothing but triggers that all carry the same query (one
+    query over several fields). The others become filters, and must not contain a trigger
+    themselves.
+
+    Returns:
+        The first trigger operand and the filter tokens, or ``None`` if the command must be
+        answered by keyword search instead (a trigger under ``NOT`` or ORed with an ordinary
+        key, several semantic criteria, or a key whose operands are unknown).
+    """
+    semantic: Token | None = None
+    filters: list[Token] = []
+    i = 0
+    while i < len(tokens):
+        parsed = _criterion(tokens, i, triggers)
+        if parsed is None:
+            return None
+        crit, j = parsed
+        if crit.semantic:
+            if semantic is not None:
+                return None
+            semantic = crit.first
+        elif crit.triggered:
+            return None
+        else:
+            filters.extend(tokens[i:j])
+        i = j
+    if semantic is None:
+        return None
+    return semantic, tuple(filters)
+
+
 def _string_value(tok: Token) -> bytes | None:
     if isinstance(tok, String):
         return tok.value
@@ -501,6 +630,7 @@ async def read_command(
     *,
     on_continuation: Callable[[], Awaitable[None]],
     max_size: int = 1024 * 1024,
+    on_progress: Callable[[], None] | None = None,
 ) -> bytes:
     """Read the rest of a command whose first line has already been read.
 
@@ -513,6 +643,8 @@ async def read_command(
         first_line: The command's first line, including CRLF.
         on_continuation: Called before each synchronizing literal is read.
         max_size: Upper bound on the complete command size.
+        on_progress: Called as each part of a literal or of a following line arrives, so a
+            slow but active upload can count as activity.
 
     Returns:
         The complete command bytes, literals inline.
@@ -532,9 +664,17 @@ async def read_command(
             raise CommandTooLargeError(f"command exceeds {max_size} bytes")
         if literal.synchronizing:
             await on_continuation()
-        buf += await reader.readexactly(literal.size)
+        remaining = literal.size
+        while remaining:
+            chunk = await reader.read(min(remaining, _LITERAL_CHUNK))
+            if not chunk:
+                raise asyncio.IncompleteReadError(bytes(buf), None)
+            buf += chunk
+            remaining -= len(chunk)
+            if on_progress is not None:
+                on_progress()
         try:
-            line = await read_line(reader, max_size - len(buf))
+            line = await read_line(reader, max_size - len(buf), on_progress=on_progress)
         except LineTooLongError:
             raise CommandTooLargeError(f"command exceeds {max_size} bytes") from None
         buf += line
