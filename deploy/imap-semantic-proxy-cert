@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
-# Copy the mail certificate and key to where imap-semantic-proxy can read them.
+# Copy Dovecot's TLS certificates to where imap-semantic-proxy can read them.
 #
 #   imap-semantic-proxy-cert [--reload]
 #
 # Installed by deploy/install.sh as /usr/local/sbin/imap-semantic-proxy-cert and run as
 # root: by the service before it starts (ExecStartPre=+), and with --reload by
-# imap-semantic-proxy-cert.service when the certificate changes. The sources are read from
-# /etc/imap-semantic-proxy/tls-source (TLS_CERT_SOURCE=, TLS_KEY_SOURCE=; they may be the
-# same file holding both). The copies go to /etc/imap-semantic-proxy/tls/, owned by root
-# and readable by the service group. A pair that does not match (a renewal caught half
-# way) is not installed; the next change to the sources triggers another run. With
-# --reload the proxy is reloaded even if the copies were current, so a reload that failed
-# before is retried.
+# imap-semantic-proxy-cert.service when a certificate or Dovecot's configuration changes.
+#
+# The proxy serves the same certificates as Dovecot. From doveconf it takes the default
+# certificate (ssl_server_cert_file / ssl_server_key_file) and the one of every local_name
+# block (Plesk writes one per domain), and builds a complete set in a new folder:
+#
+#   default.pem          the default certificate chain and key, in one file
+#   sni/<name>.pem       the same for each local_name
+#
+# owned by root and readable by the service group. Every certificate is checked against
+# its key; if any pair does not match (a renewal caught half way), nothing changes and the
+# next change triggers another run. Then the link /etc/imap-semantic-proxy/tls is switched
+# to the new folder in one step. With --reload the proxy is reloaded (no dropped sessions)
+# even if nothing changed, so a reload that failed before is retried.
 set -euo pipefail
 # Runs as root, started from the service's working directory, which the deploy user can
 # write to: never run anything relative to it.
@@ -19,6 +26,7 @@ cd /
 
 ETC=${ISP_ETC:-/etc/imap-semantic-proxy}
 GROUP=${ISP_GROUP:-mail-semantic}
+DOVECONF=${ISP_DOVECONF:-doveconf}
 UNIT=imap-semantic-proxy.service
 
 log() { printf 'imap-semantic-proxy-cert: %s\n' "$*" >&2; }
@@ -31,37 +39,79 @@ case ${1-} in
     *) die "usage: imap-semantic-proxy-cert [--reload]" ;;
 esac
 
-value() { sed -n "s/^$1=//p" "$ETC/tls-source" | tail -1; }
-[ -f "$ETC/tls-source" ] || die "$ETC/tls-source is missing (run deploy/install.sh)"
-cert_src=$(value TLS_CERT_SOURCE)
-key_src=$(value TLS_KEY_SOURCE)
-[ -n "$cert_src" ] && [ -n "$key_src" ] || die "$ETC/tls-source lacks TLS_CERT_SOURCE or TLS_KEY_SOURCE"
-[ -r "$cert_src" ] || die "cannot read $cert_src"
-[ -r "$key_src" ] || die "cannot read $key_src"
+# A setting for one local_name, or the default without a name. Dovecot 2.3 wrote file
+# settings as "<path"; 2.4 as a plain path.
+setting() {
+    local value
+    if [ -n "$2" ]; then
+        value=$("$DOVECONF" -f "local_name=$2" -h "$1") || die "doveconf cannot read $1 for $2"
+    else
+        value=$("$DOVECONF" -h "$1") || die "doveconf cannot read $1"
+    fi
+    printf '%s\n' "${value#<}"
+}
 
-dir=$ETC/tls
-install -d -m 750 -o root -g "$GROUP" "$dir"
-# One run at a time (the service start and the watcher can overlap), so the installed key
-# and certificate always come from the same run.
+# Write the chain and key of one certificate into one file, and check that they match.
+add() {
+    local label=$1 cert=$2 key=$3 out=$4
+    [ -n "$cert" ] && [ -r "$cert" ] || die "$label: cannot read the certificate ${cert:-(not set)}"
+    [ -n "$key" ] && [ -r "$key" ] || die "$label: cannot read the key ${key:-(not set)}"
+    if [ "$cert" = "$key" ]; then
+        cat "$cert" >"$out"
+    else
+        { cat "$key"; echo; cat "$cert"; } >"$out"
+    fi
+    chown "root:$GROUP" "$out"
+    chmod 640 "$out"
+    python3 -I -c '
+import ssl, sys
+ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(sys.argv[1])
+' "$out" || die "$label: $cert and $key do not form a valid pair; keeping the current set"
+}
+
+mapfile -t names < <("$DOVECONF" -n | awk '$1 == "local_name" && $NF == "{" { print $2 }' |
+    tr -d '"' | tr '[:upper:]' '[:lower:]' | sort -u)
+
+install -d -m 755 -o root -g root "$ETC"
+# One run at a time (the service start and the watcher can overlap).
 exec 9>"$ETC/.tls.lock"
 flock -w 300 9 || die "another certificate copy is still running"
-tmp=$(mktemp -d "$dir/.new.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
-install -m 640 -o root -g "$GROUP" "$cert_src" "$tmp/cert.pem"
-install -m 640 -o root -g "$GROUP" "$key_src" "$tmp/key.pem"
 
-# Load the pair as the proxy will; refuse a certificate without its key.
-python3 -I - "$tmp/cert.pem" "$tmp/key.pem" <<'PY' || die "$cert_src and $key_src do not form a valid pair; keeping the current copy"
-import ssl, sys
-ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(sys.argv[1], sys.argv[2])
-PY
+new=$(mktemp -d "$ETC/.tls.XXXXXX")
+trap 'rm -rf "$new"' EXIT
+umask 027
+mkdir "$new/sni"
+chown -R "root:$GROUP" "$new"
+chmod 750 "$new" "$new/sni"
 
-if cmp -s "$tmp/cert.pem" "$dir/cert.pem" && cmp -s "$tmp/key.pem" "$dir/key.pem"; then
-    log "certificate unchanged"
+served=()
+add default "$(setting ssl_server_cert_file "")" "$(setting ssl_server_key_file "")" \
+    "$new/default.pem"
+for name in "${names[@]}"; do
+    if [[ ! $name =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$ ]]; then
+        log "skipping local_name $name: only exact server names are supported"
+        continue
+    fi
+    add "$name" "$(setting ssl_server_cert_file "$name")" \
+        "$(setting ssl_server_key_file "$name")" "$new/sni/$name.pem"
+    served+=("$name")
+done
+
+if [ -L "$ETC/tls" ] && diff -r -q "$new" "$ETC/tls/" >/dev/null 2>&1; then
+    log "certificates unchanged (${#served[@]} server names)"
 else
-    mv -f "$tmp/key.pem" "$dir/key.pem"
-    mv -f "$tmp/cert.pem" "$dir/cert.pem"
-    log "installed $(openssl x509 -noout -subject -enddate -in "$dir/cert.pem" 2>/dev/null | tr '\n' ' ' || echo "the certificate")"
+    # A folder left by an older layout cannot be replaced by the link.
+    [ ! -e "$ETC/tls" ] || [ -L "$ETC/tls" ] || rm -rf "$ETC/tls"
+    ln -sfn "$(basename "$new")" "$ETC/.tls.link"
+    mv -Tf "$ETC/.tls.link" "$ETC/tls"
+    trap - EXIT
+    log "installed the default certificate and ${#served[@]} by name: ${served[*]}"
+    # The proxy loaded the previous set into memory; it reads only the current one.
+    current=$(basename "$new")
+    for old in "$ETC"/.tls.*/; do
+        old=${old%/}
+        [ "$(basename "$old")" = "$current" ] || rm -rf "$old"
+    done
 fi
 # Release the lock before systemctl: a restart runs this helper again (ExecStartPre).
 exec 9>&-

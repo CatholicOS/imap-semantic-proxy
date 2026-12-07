@@ -6,9 +6,11 @@ listen:
   host: "*"        # every interface, IPv4 and IPv6
   port: 993
   tls:
-    # Copies of the mail certificate kept current by imap-semantic-proxy-cert.
-    cert: "/etc/imap-semantic-proxy/tls/cert.pem"
-    key: "/etc/imap-semantic-proxy/tls/key.pem"
+    # Copies of Dovecot's certificates, kept current by imap-semantic-proxy-cert: the
+    # default, and one per server name (Dovecot's local_name blocks) chosen by SNI.
+    cert: "/etc/imap-semantic-proxy/tls/default.pem"
+    key: "/etc/imap-semantic-proxy/tls/default.pem"
+    sni_dir: "/etc/imap-semantic-proxy/tls/sni"
 
 upstream:
   host: "127.0.0.1"

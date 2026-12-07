@@ -1039,3 +1039,99 @@ async def test_continuation_text_ending_in_braces_is_not_a_literal() -> None:
     finally:
         await proxy.close()
         await up.stop()
+
+
+# -- certificates by server name (SNI) ------------------------------------------------------
+
+
+def write_sni(ca: trustme.CA, directory: Path, *names: str) -> None:
+    """Write one combined certificate-and-key file per name, as the certificate helper does."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        ca.issue_cert(name).private_key_and_cert_chain_pem.write_to_path(
+            str(directory / f"{name}.pem")
+        )
+
+
+async def served_name(port: int, ca: trustme.CA, server_name: str | None) -> str:
+    """Connect with ``server_name`` as SNI and return the certificate's first DNS name."""
+    ctx = client_context(ca)
+    ctx.check_hostname = False  # the chain is verified; the name is what the test checks
+    _r, w = await asyncio.open_connection("127.0.0.1", port, ssl=ctx, server_hostname=server_name)
+    cert = w.get_extra_info("ssl_object").getpeercert()
+    w.close()
+    with contextlib.suppress(ConnectionError, ssl.SSLError):
+        await w.wait_closed()
+    return next(value for kind, value in cert["subjectAltName"] if kind == "DNS")
+
+
+async def test_certificate_chosen_by_server_name(ca: trustme.CA, tmp_path: Path) -> None:
+    up = CapUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path, "default.example")
+    write_sni(ca, tmp_path / "sni", "mail.example.com", "example.org")
+    (tmp_path / "sni" / "README").write_text("not a certificate")
+    (tmp_path / "sni" / "Upper.example.pem").write_text("ignored: not lowercase")
+    tls = ServerTLS(cert, key, tmp_path / "sni")
+    assert tls.server_names == ("example.org", "mail.example.com")
+    proxy = await start_proxy(make_config(up.port), tls)
+    try:
+        assert await served_name(proxy.port, ca, "mail.example.com") == "mail.example.com"
+        assert await served_name(proxy.port, ca, "example.org") == "example.org"
+        # Names are matched without regard to case.
+        ctx = client_context(ca)
+        ctx.check_hostname = False
+        _r, w = await asyncio.open_connection(
+            "127.0.0.1", proxy.port, ssl=ctx, server_hostname="MAIL.Example.COM"
+        )
+        sans = w.get_extra_info("ssl_object").getpeercert()["subjectAltName"]
+        assert ("DNS", "mail.example.com") in sans
+        w.close()
+        # Other names, and clients without SNI, get the default certificate.
+        assert await served_name(proxy.port, ca, "other.example") == "default.example"
+        assert await served_name(proxy.port, ca, None) == "default.example"
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+async def test_reload_reads_the_sni_folder_again(ca: trustme.CA, tmp_path: Path) -> None:
+    up = CapUpstream()
+    await up.start()
+    cert, key = write_cert(ca, tmp_path, "default.example")
+    sni = tmp_path / "sni"
+    write_sni(ca, sni, "a.example")
+    proxy = await start_proxy(make_config(up.port), ServerTLS(cert, key, sni))
+    try:
+        assert await served_name(proxy.port, ca, "b.example") == "default.example"
+        write_sni(ca, sni, "b.example")  # Plesk added a domain
+        assert proxy.reload_tls()
+        assert await served_name(proxy.port, ca, "b.example") == "b.example"
+
+        # A broken file fails the whole reload; the previous certificates stay in use.
+        (sni / "c.example.pem").write_text("broken")
+        (sni / "b.example.pem").unlink()
+        assert not proxy.reload_tls()
+        assert await served_name(proxy.port, ca, "b.example") == "b.example"
+        assert proxy.tls is not None and proxy.tls.server_names == ("a.example", "b.example")
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+def test_missing_sni_folder_is_an_error(ca: trustme.CA, tmp_path: Path) -> None:
+    cert, key = write_cert(ca, tmp_path)
+    with pytest.raises(FileNotFoundError):
+        ServerTLS(cert, key, tmp_path / "nope")
+
+
+def test_sni_dir_config(tmp_path: Path) -> None:
+    config = parse_config(
+        {
+            "listen": {"tls": {"cert": "/c.pem", "key": "/k.pem", "sni_dir": "/etc/x/sni"}},
+            "semantic": {"token": "t"},
+        }
+    )
+    assert config.listen.tls.sni_dir == Path("/etc/x/sni")
+    with pytest.raises(ConfigError, match="sni_dir requires"):
+        parse_config({"listen": {"tls": {"sni_dir": "/etc/x/sni"}}, "semantic": {"token": "t"}})

@@ -275,6 +275,7 @@ def test_production_template_renders_valid_config(tmp_path: Path) -> None:
     config = load_config(rendered)
     assert (config.listen.host, config.listen.port) == ("*", 993)
     assert config.listen.tls.enabled and not config.listen.tls.starttls
+    assert config.listen.tls.sni_dir == Path("/etc/imap-semantic-proxy/tls/sni")
     assert (config.upstream.host, config.upstream.port) == ("127.0.0.1", 10143)
     assert config.upstream.forward_client_ip
     assert config.semantic.token == "s3cret"

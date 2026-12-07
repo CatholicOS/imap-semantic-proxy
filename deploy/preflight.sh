@@ -26,19 +26,20 @@ have plesk && run plesk version
 section "dovecot"
 if have doveconf; then
     run dovecot --version
-    for key in ssl_cert ssl_key login_trusted_networks protocols; do
-        printf '  %s = %s\n' "$key" "$(doveconf -h "$key" 2>/dev/null)"
+    # Dovecot 2.4 names first; 2.3 used ssl_cert / ssl_key.
+    for key in ssl_server_cert_file ssl_server_key_file ssl_cert ssl_key login_trusted_networks protocols; do
+        value=$(doveconf -h "$key" 2>/dev/null) && printf '  %s = %s\n' "$key" "$value"
     done
     echo "  imap-login listeners:"
     doveconf -n 2>/dev/null | sed -n '/^service imap-login {/,/^}/p' | sed 's/^/    /'
-    sni=$(doveconf -n 2>/dev/null | grep -c '^local_name ' || true)
-    echo "  per-domain certificates (local_name blocks): $sni"
-    [ "$sni" = 0 ] || echo "  NOTE: the proxy serves one certificate; clients of other domains' names would see a mismatch"
+    echo "  server names with their own certificate (local_name; the proxy serves these too):"
+    doveconf -n 2>/dev/null | awk '$1 == "local_name" && $NF == "{" { print "    " $2 }'
     run grep -n 'include' /etc/dovecot/dovecot.conf
     run ls -l /etc/dovecot/conf.d/
-    cert=$(doveconf -h ssl_cert 2>/dev/null | sed 's/^<//')
+    cert=$(doveconf -h ssl_server_cert_file 2>/dev/null || doveconf -h ssl_cert 2>/dev/null)
+    cert=${cert#<}
     if [ -n "$cert" ] && [ -r "$cert" ] && have openssl; then
-        echo "  certificate $cert:"
+        echo "  default certificate $cert:"
         openssl x509 -noout -subject -issuer -enddate -ext subjectAltName -in "$cert" 2>&1 |
             sed 's/^/    /'
     fi

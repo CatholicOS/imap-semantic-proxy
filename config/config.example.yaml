@@ -12,7 +12,12 @@ listen:
     # false (default): implicit TLS from the first byte (port 993).
     # true: listen in plain text and require clients to upgrade with STARTTLS (port 143).
     starttls: false
-    # Send SIGHUP to the process to reload cert/key without dropping connections.
+    # Optional: a folder of "<server name>.pem" files (certificate chain and key in one file).
+    # Clients that ask for that name with SNI get that certificate, as with Dovecot's
+    # local_name blocks; all others get cert/key above.
+    # sni_dir: "/etc/imap-semantic-proxy/tls/sni"
+    # Send SIGHUP to the process to reload the certificates (and the folder) without
+    # dropping connections.
 
 upstream:
   host: "127.0.0.1"

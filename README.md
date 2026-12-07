@@ -108,7 +108,7 @@ Search queries are never logged. Pass-through searches are logged only at `DEBUG
 
 ## Deployment
 
-`deploy/` holds the tooling: a read-only preflight check, a one-time `install.sh`, `release.sh` for versioned releases with rollback, systemd units (the proxy as an unprivileged user on port 993, and a watcher that reloads the certificate when Plesk renews it), and the Dovecot drop-in that moves Dovecot to `127.0.0.1:10143`. Pushing a `v*` tag deploys through GitHub Actions. [docs/deployment.md](docs/deployment.md) is the runbook, including the cutover and its rollback.
+`deploy/` holds the tooling: a read-only preflight check, a one-time `install.sh`, `release.sh` for versioned releases with rollback, systemd units (the proxy as an unprivileged user on port 993, serving Dovecot's certificates, one per domain by SNI, and a watcher that reloads them when Plesk renews one or adds a domain), and the Dovecot drop-in that moves Dovecot to `127.0.0.1:10143`. Pushing a `v*` tag deploys through GitHub Actions. [docs/deployment.md](docs/deployment.md) is the runbook, including the cutover and its rollback.
 
 ## License
 

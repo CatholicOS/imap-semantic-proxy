@@ -42,11 +42,15 @@ class TLSConfig:
         key: Path to the PEM private key, or ``None`` to listen in plain text.
         starttls: Listen in plain text and let clients upgrade with ``STARTTLS`` (typically on
             port 143) instead of implicit TLS from the first byte (port 993).
+        sni_dir: Folder of ``<server name>.pem`` files (certificate chain and key in one
+            file), served to clients that ask for that name with SNI; ``cert`` and ``key``
+            remain the default. ``None`` serves ``cert`` to every client.
     """
 
     cert: Path | None = None
     key: Path | None = None
     starttls: bool = False
+    sni_dir: Path | None = None
 
     @property
     def enabled(self) -> bool:
@@ -290,7 +294,7 @@ def parse_config(data: Any) -> Config:
     listen_raw = _mapping(root.get("listen", {}), "listen")
     _reject_unknown(listen_raw, {"host", "port", "tls"}, "listen")
     tls_raw = _mapping(listen_raw.get("tls", {}), "listen.tls")
-    _reject_unknown(tls_raw, {"cert", "key", "starttls"}, "listen.tls")
+    _reject_unknown(tls_raw, {"cert", "key", "starttls", "sni_dir"}, "listen.tls")
     cert = _opt_path(tls_raw.get("cert"), "listen.tls.cert")
     key = _opt_path(tls_raw.get("key"), "listen.tls.key")
     if (cert is None) != (key is None):
@@ -298,10 +302,13 @@ def parse_config(data: Any) -> Config:
     starttls = _bool(tls_raw.get("starttls", TLSConfig.starttls), "listen.tls.starttls")
     if starttls and cert is None:
         raise ConfigError("listen.tls.starttls requires listen.tls.cert and listen.tls.key")
+    sni_dir = _opt_path(tls_raw.get("sni_dir"), "listen.tls.sni_dir")
+    if sni_dir is not None and cert is None:
+        raise ConfigError("listen.tls.sni_dir requires listen.tls.cert and listen.tls.key")
     listen = ListenConfig(
         host=_str(listen_raw.get("host", ListenConfig.host), "listen.host"),
         port=_port(listen_raw.get("port", ListenConfig.port), "listen.port"),
-        tls=TLSConfig(cert=cert, key=key, starttls=starttls),
+        tls=TLSConfig(cert=cert, key=key, starttls=starttls, sni_dir=sni_dir),
     )
 
     up_raw = _mapping(root.get("upstream", {}), "upstream")

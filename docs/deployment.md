@@ -21,17 +21,17 @@ the cutover can be undone in about a minute.
 | `/opt/imap-semantic-proxy/releases/<version>/` | `imap-proxy-deploy` | One release: the code and its own `venv` |
 | `/opt/imap-semantic-proxy/current` | `imap-proxy-deploy` | Link to the running release |
 | `/etc/imap-semantic-proxy/config.yaml` | `root:mail-semantic` 640 | Configuration, with the API token |
-| `/etc/imap-semantic-proxy/tls/` | `root:mail-semantic` 750 | Copies of the mail certificate and key |
-| `/etc/imap-semantic-proxy/tls-source` | root | Where the certificate is copied from |
-| `/usr/local/sbin/imap-semantic-proxy-cert` | root | Copies the certificate; reloads on renewal |
+| `/etc/imap-semantic-proxy/tls/` | `root:mail-semantic` 750 | Link to a copy of Dovecot's certificates: `default.pem`, and `sni/<name>.pem` per `local_name` |
+| `/usr/local/sbin/imap-semantic-proxy-cert` | root | Copies the certificates; reloads on renewal |
 | `/etc/systemd/system/imap-semantic-proxy.service` | root | The proxy, as `mail-semantic` |
 | `/etc/systemd/system/imap-semantic-proxy-cert.{path,service}` | root | Certificate renewal watcher |
 | `/etc/dovecot/conf.d/zz-imap-semantic-proxy.conf` | root | Moves Dovecot off 993 (cutover only) |
 
 The proxy runs as the unprivileged `mail-semantic` user, which it shares with
-mail-semantic-search. It binds port 993 with `CAP_NET_BIND_SERVICE` only. The mail
-certificate's key stays readable by root only, and a root-run helper copies it for the
-proxy. Releases come from GitHub Actions through the `imap-proxy-deploy` user. That user
+mail-semantic-search. It binds port 993 with `CAP_NET_BIND_SERVICE` only. It serves the
+same certificates as Dovecot: the default one, and per server name (SNI) the one of each
+`local_name` block that Plesk writes per domain. The keys stay readable by root only, and
+a root-run helper copies them for the proxy. Releases come from GitHub Actions through the `imap-proxy-deploy` user. That user
 can switch releases and restart the proxy if it is already running, and nothing else.
 
 ## 1. Preflight (read-only)
@@ -46,13 +46,10 @@ sudo deploy/preflight.sh
 It changes nothing. Check its output for:
 
 - **Python 3.11+** with `venv`.
-- **Dovecot version.** The drop-in uses Dovecot 2.3 syntax; 2.4 changed the configuration
-  format.
-- **`ssl_cert` / `ssl_key`.** These are the files the proxy will serve, and install.sh
-  reads them by default.
-- **`local_name` blocks.** If Dovecot serves more than one certificate by SNI, the proxy
-  serves only one. Clients that connect under the other names would see a certificate
-  mismatch.
+- **Dovecot version.** The drop-in uses Dovecot 2.4 syntax. On 2.3, change `listen` to
+  `address` in it.
+- **The default certificate and the `local_name` list.** The proxy serves the same ones.
+  Only exact names are supported; the helper skips wildcard `local_name` blocks and says so.
 - **`login_trusted_networks`.** If it is already set, merge its value into the drop-in
   (step 4), because the drop-in replaces it.
 - **Includes of `conf.d/*.conf`.** `dovecot.conf` must include `/etc/dovecot/conf.d/*.conf`,
@@ -73,14 +70,11 @@ sudo deploy/install.sh --deploy-key "ssh-ed25519 AAAA... github-actions@imap-sem
 install.sh does the following:
 - creates the `imap-proxy-deploy` user (and `mail-semantic`, if missing);
 - writes `/etc/imap-semantic-proxy/config.yaml`, taking the API token from mail-semantic-search;
-- installs the units and the certificate helper, and makes the first copy of the certificate;
+- installs the units and the certificate helper, and makes the first copy of the certificates;
 - deploys this checkout as the first release and checks the configuration;
 - enables the certificate watcher.
 
 It does **not** start the proxy or touch Dovecot. You can run it again safely.
-
-Use `--tls-cert` / `--tls-key` if the certificate should not be Dovecot's `ssl_cert` /
-`ssl_key`.
 
 Then, in the GitHub repository (Settings → Secrets and variables → Actions):
 
@@ -108,6 +102,11 @@ sudo systemd-run --unit=imap-semantic-proxy-test --uid=mail-semantic --gid=mail-
     -c /etc/imap-semantic-proxy/test.yaml
 
 curl -s http://127.0.0.1:8098/health        # {"status": "ok", ...}
+# Each domain gets its own certificate:
+for name in catholicdigitalcommons.org mail.johnromanodorazio.com mail.bibleget.io; do
+    openssl s_client -connect 127.0.0.1:9993 -servername "$name" </dev/null 2>/dev/null |
+        openssl x509 -noout -subject
+done
 openssl s_client -quiet -connect 127.0.0.1:9993 -servername catholicdigitalcommons.org
 ```
 
@@ -154,7 +153,8 @@ Then verify:
   the server has IPv6.
 - `curl -s http://127.0.0.1:8097/health` gives `"status": "ok"`.
 - `openssl s_client -connect catholicdigitalcommons.org:993 -servername catholicdigitalcommons.org </dev/null`
-  shows the expected certificate and `* OK [CAPABILITY ...`.
+  shows the expected certificate and `* OK [CAPABILITY ...`. Repeat with
+  `-servername mail.johnromanodorazio.com` and `mail.bibleget.io`: each domain gets its own.
 - `journalctl -u imap-semantic-proxy -f` shows JSON lines for connections and searches.
 - FairEmail and Thunderbird connect, and a `~` search returns results.
 - Dovecot's log shows the clients' addresses (`rip=`), not `127.0.0.1`. Check with
@@ -178,9 +178,9 @@ does nothing while the proxy is stopped.
   release and restarts the proxy. A restart ends open IMAP sessions, and clients
   reconnect. If the proxy does not come back, the previous release is restored. To roll
   back by hand, run the Deploy workflow with an earlier tag.
-- **Certificate renewals.** Plesk renews the mail certificate, and the watcher copies it
-  and reloads the proxy without dropping sessions. To check it by hand, run
-  `sudo systemctl start imap-semantic-proxy-cert.service` and then
+- **Certificate renewals.** When Plesk renews a certificate or adds a domain, the watcher
+  copies the current set and reloads the proxy without dropping sessions. To check it by
+  hand, run `sudo systemctl start imap-semantic-proxy-cert.service` and then
   `journalctl -u imap-semantic-proxy-cert`.
 - **Monitoring.** Poll `http://127.0.0.1:8097/health` every 30–60 s and alert on HTTP 503.
   Each poll logs one short Dovecot session. `degraded` means the semantic API is down: mail

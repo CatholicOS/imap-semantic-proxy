@@ -5,9 +5,10 @@
 #
 # Options:
 #   --deploy-key KEY    Public SSH key CI deploys with (added for imap-proxy-deploy)
-#   --tls-cert PATH     Certificate (chain) Dovecot serves; default: doveconf's ssl_cert
-#   --tls-key PATH      Its private key; default: doveconf's ssl_key
 #   --no-release        Do not deploy this checkout as the first release
+#
+# The proxy serves Dovecot's own certificates: imap-semantic-proxy-cert copies them from
+# doveconf (the default and every local_name) and keeps them current.
 #
 # Safe to run again: it creates what is missing and leaves an existing config.yaml alone.
 # Re-run it after changing deploy/systemd, deploy/imap-semantic-proxy-cert or this script.
@@ -19,7 +20,7 @@
 # user controls (/opt/imap-semantic-proxy and its home directory); those steps run as
 # the deploy user.
 #
-# Requires: python3 (3.11+) with venv, curl, sudo, systemd, Dovecot.
+# Requires: python3 (3.11+) with venv, curl, sudo, systemd, Dovecot (doveconf).
 set -euo pipefail
 
 BASE=/opt/imap-semantic-proxy
@@ -31,15 +32,11 @@ UNIT_DIR=/etc/systemd/system
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 
 deploy_key=
-tls_cert=
-tls_key=
 first_release=1
 
 while [ $# -gt 0 ]; do
     case $1 in
         --deploy-key) deploy_key=$2; shift 2 ;;
-        --tls-cert) tls_cert=$2; shift 2 ;;
-        --tls-key) tls_key=$2; shift 2 ;;
         --no-release) first_release=0; shift ;;
         -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -52,19 +49,9 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "run as root"
 command -v curl >/dev/null || die "curl not found"
 command -v systemctl >/dev/null || die "systemd not found"
+command -v doveconf >/dev/null || die "doveconf not found"
 python3 -c 'import sys, venv, ensurepip; sys.exit(sys.version_info < (3, 11))' ||
     die "python3 3.11+ with the venv module is required (apt install python3-venv)"
-
-# Dovecot's file settings look like "</etc/dovecot/private/ssl-cert-and-key.pem".
-dovecot_file() { doveconf -h "$1" 2>/dev/null | sed 's/^<//'; }
-if [ -z "$tls_cert" ] || [ -z "$tls_key" ]; then
-    command -v doveconf >/dev/null || die "doveconf not found: pass --tls-cert and --tls-key"
-    [ -n "$tls_cert" ] || tls_cert=$(dovecot_file ssl_cert)
-    [ -n "$tls_key" ] || tls_key=$(dovecot_file ssl_key)
-fi
-[ -f "$tls_cert" ] || die "certificate not found: ${tls_cert:-(none)}"
-[ -f "$tls_key" ] || die "key not found: ${tls_key:-(none)}"
-case $tls_cert$tls_key in *[[:space:]]*) die "certificate paths must not contain spaces" ;; esac
 
 as_deploy() { sudo -u "$DEPLOY_USER" -H "$@"; }
 
@@ -117,9 +104,6 @@ fi
 chown "root:$SERVICE_USER" "$ETC/config.yaml"
 chmod 640 "$ETC/config.yaml"
 
-printf 'TLS_CERT_SOURCE=%s\nTLS_KEY_SOURCE=%s\n' "$tls_cert" "$tls_key" >"$ETC/tls-source"
-chmod 644 "$ETC/tls-source"
-log "certificate source: $tls_cert (key: $tls_key)"
 
 # -- certificate helper and systemd units ---------------------------------------------------
 log "systemd units"
@@ -127,12 +111,10 @@ install -m 755 -o root -g root "$REPO/deploy/imap-semantic-proxy-cert" \
     /usr/local/sbin/imap-semantic-proxy-cert
 install -m 644 "$REPO/deploy/systemd/imap-semantic-proxy.service" "$UNIT_DIR/"
 install -m 644 "$REPO/deploy/systemd/imap-semantic-proxy-cert.service" "$UNIT_DIR/"
-sed -e "s|@TLS_CERT_SOURCE@|$tls_cert|" -e "s|@TLS_KEY_SOURCE@|$tls_key|" \
-    "$REPO/deploy/systemd/imap-semantic-proxy-cert.path" >"$UNIT_DIR/imap-semantic-proxy-cert.path"
-chmod 644 "$UNIT_DIR/imap-semantic-proxy-cert.path"
+install -m 644 "$REPO/deploy/systemd/imap-semantic-proxy-cert.path" "$UNIT_DIR/"
 systemctl daemon-reload
 
-# The first copy now, so a configuration check can load it before the cutover.
+# The first copy now, so the configuration check below can load it.
 /usr/local/sbin/imap-semantic-proxy-cert
 
 log "sudo rules for $DEPLOY_USER"
