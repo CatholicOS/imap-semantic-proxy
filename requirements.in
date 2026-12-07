@@ -1,0 +1,4 @@
+# Top-level runtime dependencies (the same as pyproject.toml). requirements.txt pins the
+# full set for releases; regenerate it from this file in a clean venv with `pip freeze`.
+httpx>=0.27
+PyYAML>=6.0

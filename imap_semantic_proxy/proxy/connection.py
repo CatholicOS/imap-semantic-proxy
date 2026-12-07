@@ -103,6 +103,11 @@ _UNTAGGED_NAME_RE = re.compile(rb"^\* (?:\d+ )?([A-Za-z][A-Za-z0-9.-]*)(?=[ (\r\
 _WHOLE_UNTAGGED = frozenset({b"OK", b"NO", b"BAD", b"BYE", b"PREAUTH", b"CAPABILITY"})
 
 
+def _untagged_name(line: bytes) -> bytes | None:
+    m = _UNTAGGED_NAME_RE.match(line)
+    return m.group(1).upper() if m is not None else None
+
+
 class _ResponseTooLongError(Exception):
     """Internal: an upstream line the proxy must read whole exceeds its limit."""
 
@@ -148,10 +153,19 @@ class _Fallback(Exception):
 
 @dataclass
 class _InternalCommand:
-    """A command the proxy sent to Dovecot itself; its responses are not forwarded."""
+    """A command the proxy sent to Dovecot itself; its responses are not forwarded.
+
+    Attributes:
+        tag: The proxy-internal tag.
+        done: Set when the command completes: the ``* SEARCH`` numbers on ``OK``, else
+            ``None``.
+        untagged: The untagged response name the command produces, which is diverted.
+        numbers: ``* SEARCH`` numbers collected so far.
+    """
 
     tag: str
     done: asyncio.Future[list[int] | None]
+    untagged: bytes = b"SEARCH"
     numbers: list[int] = field(default_factory=list)
 
 
@@ -268,6 +282,8 @@ class Connection:
                     await _close_writer(upstream.writer)
                     return
                 self.upstream = upstream
+                if self.config.upstream.forward_client_ip:
+                    self._send_client_id()
             except (OSError, TimeoutError) as exc:
                 logger.warning("conn=%d upstream connect failed: %s", self.id, exc)
                 await self._send_bye(b"* BYE [UNAVAILABLE] Upstream server unavailable\r\n")
@@ -397,6 +413,9 @@ class Connection:
             return True
         if name == "COMPRESS":
             await self._reply(tag, b"NO [CANNOT] COMPRESS is not available")
+            return True
+        if name == "ID" and self.config.upstream.forward_client_ip:
+            await self._answer_id(tag, line)
             return True
         if name in ("LOGIN", "AUTHENTICATE") and self._tls_required:
             await self._reply(tag, b"NO [PRIVACYREQUIRED] Use STARTTLS first")
@@ -549,6 +568,55 @@ class Connection:
             extra={"event": "search", "conn": self.id, "path": "fallback", "reason": reason},
         )
         raise _Fallback(reason)
+
+    async def _answer_id(self, tag: str, line: bytes) -> None:
+        """Answer a client's ``ID`` locally while the proxy forwards the client's address.
+
+        Dovecot trusts ``x-`` fields in ``ID`` from the proxy's address, so a client ``ID``
+        must not reach it: ``x-originating-ip`` would replace the address the proxy sent
+        (evading authentication penalties and fail2ban), and ``x-forward-*`` would pass
+        values into authentication. RFC 2971 lets a server answer ``ID NIL``.
+        """
+        try:
+            data = await read_command(
+                self.client.reader,
+                line,
+                on_continuation=self._send_continuation,
+                max_size=_MAX_CAPTURE,
+                on_progress=self._activity.touch,
+            )
+        except CommandTooLargeError:
+            await self._reply(tag, b"BAD Command too large")
+            raise _ClosedError from None
+        self._count_in(data[len(line) :])
+        self.state.on_local(tag)
+        async with self._client_lock:
+            self._write_client(b"* ID NIL\r\n" + tagged(tag, "OK", "ID completed"))
+            await self.client.writer.drain()
+
+    def _send_client_id(self) -> None:
+        """Tell Dovecot the client's real address with ``ID`` (RFC 2971), before any login.
+
+        Dovecot applies ``x-originating-ip`` only from ``login_trusted_networks``. It then logs
+        the client's address and bases its authentication penalty, and anything watching its
+        logs (fail2ban), on that address instead of the proxy's. The responses are diverted.
+        """
+        assert self.upstream is not None
+        fields: list[tuple[str, object]] = []
+        for prefix, info in (
+            ("x-originating", self.client.writer.get_extra_info("peername")),
+            ("x-connected", self.client.writer.get_extra_info("sockname")),
+        ):
+            if isinstance(info, tuple) and len(info) >= 2:
+                fields += [(f"{prefix}-ip", info[0]), (f"{prefix}-port", info[1])]
+        if not fields:
+            return
+        tag = f"isp{self.id}.{next(self._internal_ids)}"
+        self._internal = _InternalCommand(
+            tag, asyncio.get_running_loop().create_future(), untagged=b"ID"
+        )
+        pairs = " ".join(f'"{key}" "{value}"' for key, value in fields)
+        self.upstream.writer.write(f"{tag} ID ({pairs})\r\n".encode("ascii"))
 
     async def _resolve(self, uids: list[int], search: SemanticSearch) -> list[int]:
         """Have Dovecot map candidate UIDs to the client's answer (see module docstring).
@@ -765,6 +833,7 @@ class Connection:
                 # _needs_whole_line); observing needs only its start.
                 if complete and self._divert_internal(line):
                     self._activity.touch()  # activity, but not sent to the client
+                    await self._discard_literals(reader, line)
                 else:
                     self._count_out(line)
                     self._observe_response(line)
@@ -819,37 +888,70 @@ class Connection:
         """Whether a response line starting with ``start`` must be read whole.
 
         Capability lists and status responses can be rewritten or update the session state,
-        tagged completions are matched to commands, and while the proxy's own lookup runs its
-        ``* SEARCH`` is diverted. Untagged data (``FETCH``, ``SEARCH``, ``LIST`` ...) and
-        ``+`` continuation requests are forwarded as they arrive. A line whose start cannot be
-        classified is read whole.
+        tagged completions are matched to commands, and while one of the proxy's own commands
+        runs, its untagged response (``* SEARCH``, ``* ID``) is diverted. Untagged data
+        (``FETCH``, ``SEARCH``, ``LIST`` ...) and ``+`` continuation requests are forwarded as
+        they arrive. A line whose start cannot be classified is read whole.
         """
         if start.startswith(b"+"):
             return False
-        m = _UNTAGGED_NAME_RE.match(start)
-        if m is None:
+        name = _untagged_name(start)
+        if name is None:
             return True  # tagged, or unrecognized
-        name = m.group(1).upper()
         if name in _WHOLE_UNTAGGED:
             return True
-        return name == b"SEARCH" and self._internal is not None
+        return self._internal is not None and name == self._internal.untagged
 
     def _divert_internal(self, line: bytes) -> bool:
         """Consume responses to the proxy's own command. Returns ``True`` if consumed."""
         internal = self._internal
         if internal is None:
             return False
-        numbers = parse_search_response(line)
-        if numbers is not None:
-            internal.numbers.extend(numbers)
+        if internal.untagged == b"SEARCH":
+            numbers = parse_search_response(line)
+            if numbers is not None:
+                internal.numbers.extend(numbers)
+                return True
+        elif _untagged_name(line) == internal.untagged:
             return True
         if line.startswith(internal.tag.encode("ascii") + b" "):
             self._internal = None
             ok = line[len(internal.tag) + 1 :].upper().startswith(b"OK")
+            if not ok and internal.untagged == b"ID":
+                logger.warning(
+                    "conn=%d upstream refused ID; the client address is not forwarded", self.id
+                )
             if not internal.done.done():
                 internal.done.set_result(internal.numbers if ok else None)
             return True
         return False
+
+    async def _discard_literals(self, reader: asyncio.StreamReader, line: bytes) -> None:
+        """Read and drop the literals a diverted response line announces, and their lines.
+
+        A diverted ``* ID`` response may carry its values as literals (``{5}``). Their bytes
+        must not reach the client as if they were the next response. Status responses
+        (the tagged completion) carry no literals: a ``{N}`` in their text is just text.
+        """
+        if _STATUS_RESPONSE_RE.match(line):
+            return
+        tail = line[-LITERAL_TAIL:]
+        while (literal := literal_at_end(tail)) is not None:
+            remaining = literal.size
+            while remaining:
+                chunk = await reader.read(min(remaining, _CHUNK_SIZE))
+                if not chunk:
+                    raise asyncio.IncompleteReadError(b"", remaining)
+                remaining -= len(chunk)
+                self._activity.touch()
+            tail = b""
+            done = False
+            while not done:
+                part, done = await read_line_part(reader)
+                if not part:
+                    return
+                self._activity.touch()
+                tail = (tail + part)[-LITERAL_TAIL:]
 
     def _observe_response(self, line: bytes) -> None:
         """Update session and framing state from a response before the client sees it."""

@@ -1,0 +1,9 @@
+# Started by imap-semantic-proxy-cert.path when a certificate or Dovecot's configuration
+# changes: copies the certificates for the proxy and reloads it (no dropped connections) if
+# it is running.
+[Unit]
+Description=Copy Dovecot's certificates for imap-semantic-proxy and reload it
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/imap-semantic-proxy-cert --reload

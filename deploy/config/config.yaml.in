@@ -1,0 +1,39 @@
+# imap-semantic-proxy production configuration, written by deploy/install.sh from
+# deploy/config/config.yaml.in. Readable by root and the mail-semantic group only: it holds
+# the semantic API token. Edit it in place; install.sh never overwrites it.
+
+listen:
+  host: "*"        # every interface, IPv4 and IPv6
+  port: 993
+  tls:
+    # Copies of Dovecot's certificates, kept current by imap-semantic-proxy-cert: the
+    # default, and one per server name (Dovecot's local_name blocks) chosen by SNI.
+    cert: "/etc/imap-semantic-proxy/tls/default.pem"
+    key: "/etc/imap-semantic-proxy/tls/default.pem"
+    sni_dir: "/etc/imap-semantic-proxy/tls/sni"
+
+upstream:
+  host: "127.0.0.1"
+  port: 10143      # Dovecot's loopback listener (deploy/dovecot/zz-imap-semantic-proxy.conf)
+  # Dovecot sees each client's address: logs, auth penalties and fail2ban keep working.
+  forward_client_ip: true
+
+semantic:
+  url: "http://127.0.0.1:8095"
+  token: "@API_TOKEN@"
+  timeout_s: 5.0
+  limit: 50
+  enabled: true
+
+proxy:
+  connection_timeout_s: 30
+  idle_timeout_s: 1800
+  max_connections: 500
+
+monitoring:
+  enabled: true
+  host: "127.0.0.1"
+  port: 8097
+
+log_level: "INFO"
+log_format: "json"

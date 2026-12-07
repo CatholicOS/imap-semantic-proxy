@@ -451,6 +451,9 @@ class _Session:
         else:
             self.send(f"{tag} BAD Expected DONE\r\n")
 
+    async def cmd_id(self, tag: str, args: list, uid: bool) -> None:
+        self.send(f'* ID ("name" "Fake Dovecot")\r\n{tag} OK ID completed.\r\n')
+
     async def cmd_logout(self, tag: str, args: list, uid: bool) -> bool:
         self.send(f"* BYE Logging out\r\n{tag} OK Logout completed.\r\n")
         return False

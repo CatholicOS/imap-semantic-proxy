@@ -1,0 +1,45 @@
+# The IMAP proxy on port 993, in front of Dovecot on 127.0.0.1:10143. Installed by
+# deploy/install.sh; runs the release that /opt/imap-semantic-proxy/current points to.
+#
+# SIGHUP (systemctl reload) reloads the TLS certificate without dropping connections.
+# imap-semantic-proxy-cert.path does that when Plesk renews the mail certificate.
+[Unit]
+Description=IMAP Semantic Proxy (port 993 -> Dovecot; ~ searches -> semantic API)
+Wants=network-online.target
+After=network-online.target dovecot.service mail-semantic-api.service
+
+[Service]
+Type=simple
+User=mail-semantic
+Group=mail-semantic
+WorkingDirectory=/opt/imap-semantic-proxy/current
+# The mail certificate's key is readable by root only. "+": this step runs as root,
+# outside the sandbox below, and copies it to a file the service user may read.
+ExecStartPre=+/usr/local/sbin/imap-semantic-proxy-cert
+# -m with the release as working directory: the package is imported from the release.
+ExecStart=/opt/imap-semantic-proxy/current/venv/bin/python -m imap_semantic_proxy -c /etc/imap-semantic-proxy/config.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+# Port 993 without root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# Two sockets per session (client and Dovecot): room for max_connections = 500 and more.
+LimitNOFILE=8192
+MemoryHigh=192M
+MemoryMax=256M
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

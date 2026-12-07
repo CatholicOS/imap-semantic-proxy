@@ -111,7 +111,7 @@ class ProxyServer:
         # the CPU-intensive TLS handshake begins.
         self._server = await asyncio.start_server(
             self._handle,
-            listen.host,
+            None if listen.host == "*" else listen.host,
             listen.port,
         )
         mode = "implicit TLS" if self.implicit_tls else "STARTTLS" if self.tls else "plain"

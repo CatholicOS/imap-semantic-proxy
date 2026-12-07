@@ -106,9 +106,9 @@ The proxy serves an HTTP endpoint on `127.0.0.1:8097` (the `monitoring` section 
 
 Search queries are never logged. Pass-through searches are logged only at `DEBUG`.
 
-## Deployment (planned)
+## Deployment
 
-The proxy will ship as a systemd service (`imap-semantic-proxy.service`) listening on port 993, with Dovecot moved to `127.0.0.1:10143`. TLS certificates are shared from the existing Let's Encrypt chain managed by Plesk/acme.sh.
+`deploy/` holds the tooling: a read-only preflight check, a one-time `install.sh`, `release.sh` for versioned releases with rollback, systemd units (the proxy as an unprivileged user on port 993, serving Dovecot's certificates, one per domain by SNI, and a watcher that reloads them when Plesk renews one or adds a domain), and the Dovecot drop-in that moves Dovecot to `127.0.0.1:10143`. Pushing a `v*` tag deploys through GitHub Actions. [docs/deployment.md](docs/deployment.md) is the runbook, including the cutover and its rollback.
 
 ## License
 
