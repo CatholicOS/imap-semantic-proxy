@@ -1,0 +1,14 @@
+# Safety net for imap-semantic-proxy-cert.path: copies Dovecot's certificates once a day,
+# so a renewal the path unit does not see (a certificate outside the watched folders)
+# reaches the proxy long before the old certificate expires.
+[Unit]
+Description=Daily copy of Dovecot's certificates for imap-semantic-proxy
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+Unit=imap-semantic-proxy-cert.service
+
+[Install]
+WantedBy=timers.target

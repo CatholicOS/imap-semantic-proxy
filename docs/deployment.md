@@ -24,7 +24,7 @@ the cutover can be undone in about a minute.
 | `/etc/imap-semantic-proxy/tls/` | `root:mail-semantic` 750 | Link to a copy of Dovecot's certificates: `default.pem`, and `sni/<name>.pem` per `local_name` |
 | `/usr/local/sbin/imap-semantic-proxy-cert` | root | Copies the certificates; reloads on renewal |
 | `/etc/systemd/system/imap-semantic-proxy.service` | root | The proxy, as `mail-semantic` |
-| `/etc/systemd/system/imap-semantic-proxy-cert.{path,service}` | root | Certificate renewal watcher |
+| `/etc/systemd/system/imap-semantic-proxy-cert.{path,timer,service}` | root | Certificate renewal watcher, and a daily copy as a safety net |
 | `/etc/dovecot/conf.d/zz-imap-semantic-proxy.conf` | root | Moves Dovecot off 993 (cutover only) |
 
 The proxy runs as the unprivileged `mail-semantic` user, which it shares with
@@ -179,7 +179,9 @@ does nothing while the proxy is stopped.
   reconnect. If the proxy does not come back, the previous release is restored. To roll
   back by hand, run the Deploy workflow with an earlier tag.
 - **Certificate renewals.** When Plesk renews a certificate or adds a domain, the watcher
-  copies the current set and reloads the proxy without dropping sessions. To check it by
+  copies the current set and reloads the proxy without dropping sessions. A daily timer
+  does the same, for renewals the watcher cannot see (certificates kept outside Plesk's
+  folders; their renewal hook can also run `imap-semantic-proxy-cert --reload`). To check it by
   hand, run `sudo systemctl start imap-semantic-proxy-cert.service` and then
   `journalctl -u imap-semantic-proxy-cert`.
 - **Monitoring.** Poll `http://127.0.0.1:8097/health` every 30–60 s and alert on HTTP 503.

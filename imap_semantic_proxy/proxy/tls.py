@@ -109,7 +109,10 @@ class ServerTLS:
         if self.sni_dir is not None:
             if not self.sni_dir.is_dir():
                 raise FileNotFoundError(f"SNI folder not found: {self.sni_dir}")
-            for path in sorted(self.sni_dir.glob("*.pem")):
+            # iterdir, not glob: glob reports a folder it cannot list as empty, which would
+            # silently drop every per-name certificate.
+            pems = sorted(p for p in self.sni_dir.iterdir() if p.name.endswith(".pem"))
+            for path in pems:
                 name = path.name[: -len(".pem")]
                 if not _SERVER_NAME_RE.fullmatch(name):
                     logger.warning("ignoring %s: not a lowercase server name", path)

@@ -1,7 +1,9 @@
-# Watches where Dovecot's certificates and their configuration live: Plesk renews
+# Watches where Plesk keeps Dovecot's certificates and their configuration: it renews
 # certificates under /opt/psa/var/certificates and writes a conf.d file per domain. Any
 # change runs imap-semantic-proxy-cert.service, which copies the current set and reloads
-# the proxy.
+# the proxy. Certificates kept elsewhere (acme.sh, certbot) are not watched: the daily
+# imap-semantic-proxy-cert.timer still picks up their renewals, or have the renewal hook
+# run `imap-semantic-proxy-cert --reload`.
 [Unit]
 Description=Watch Dovecot's certificates for imap-semantic-proxy
 

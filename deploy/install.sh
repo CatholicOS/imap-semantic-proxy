@@ -112,6 +112,7 @@ install -m 755 -o root -g root "$REPO/deploy/imap-semantic-proxy-cert" \
 install -m 644 "$REPO/deploy/systemd/imap-semantic-proxy.service" "$UNIT_DIR/"
 install -m 644 "$REPO/deploy/systemd/imap-semantic-proxy-cert.service" "$UNIT_DIR/"
 install -m 644 "$REPO/deploy/systemd/imap-semantic-proxy-cert.path" "$UNIT_DIR/"
+install -m 644 "$REPO/deploy/systemd/imap-semantic-proxy-cert.timer" "$UNIT_DIR/"
 systemctl daemon-reload
 
 # The first copy now, so the configuration check below can load it.
@@ -153,7 +154,7 @@ fi
 
 # -- enable ---------------------------------------------------------------------------------
 log "enabling the certificate watcher"
-systemctl enable --quiet --now imap-semantic-proxy-cert.path
+systemctl enable --quiet --now imap-semantic-proxy-cert.path imap-semantic-proxy-cert.timer
 if systemctl is-active --quiet imap-semantic-proxy.service; then
     systemctl restart imap-semantic-proxy.service
     log "restarted imap-semantic-proxy.service"

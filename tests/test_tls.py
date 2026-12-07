@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import gc
 import logging
+import os
 import ssl
 import sys
 from dataclasses import replace
@@ -1135,3 +1136,17 @@ def test_sni_dir_config(tmp_path: Path) -> None:
     assert config.listen.tls.sni_dir == Path("/etc/x/sni")
     with pytest.raises(ConfigError, match="sni_dir requires"):
         parse_config({"listen": {"tls": {"sni_dir": "/etc/x/sni"}}, "semantic": {"token": "t"}})
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX non-root")
+def test_unlistable_sni_folder_fails_the_reload(ca: trustme.CA, tmp_path: Path) -> None:
+    cert, key = write_cert(ca, tmp_path, "default.example")
+    sni = tmp_path / "sni"
+    write_sni(ca, sni, "a.example")
+    tls = ServerTLS(cert, key, sni)
+    sni.chmod(0o311)  # files still reachable, but the folder cannot be listed
+    try:
+        assert not tls.reload()
+        assert tls.server_names == ("a.example",)
+    finally:
+        sni.chmod(0o755)

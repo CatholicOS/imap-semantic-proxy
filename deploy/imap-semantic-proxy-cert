@@ -39,8 +39,15 @@ case ${1-} in
     *) die "usage: imap-semantic-proxy-cert [--reload]" ;;
 esac
 
-# A setting for one local_name, or the default without a name. Dovecot 2.3 wrote file
-# settings as "<path"; 2.4 as a plain path.
+# Dovecot 2.4 names the certificate settings ssl_server_cert_file / ssl_server_key_file;
+# 2.3 named them ssl_cert / ssl_key and wrote file settings as "<path".
+if "$DOVECONF" -h ssl_server_cert_file >/dev/null 2>&1; then
+    CERT_SETTING=ssl_server_cert_file KEY_SETTING=ssl_server_key_file
+else
+    CERT_SETTING=ssl_cert KEY_SETTING=ssl_key
+fi
+
+# A setting for one local_name, or the default without a name.
 setting() {
     local value
     if [ -n "$2" ]; then
@@ -69,7 +76,9 @@ ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(sys.argv[1])
 ' "$out" || die "$label: $cert and $key do not form a valid pair; keeping the current set"
 }
 
-mapfile -t names < <("$DOVECONF" -n | awk '$1 == "local_name" && $NF == "{" { print $2 }' |
+# Read the configuration first: a failure must not look like a list without names.
+config=$("$DOVECONF" -n) || die "doveconf -n failed; keeping the current set"
+mapfile -t names < <(printf '%s\n' "$config" | awk '$1 == "local_name" && $NF == "{" { print $2 }' |
     tr -d '"' | tr '[:upper:]' '[:lower:]' | sort -u)
 
 install -d -m 755 -o root -g root "$ETC"
@@ -85,15 +94,15 @@ chown -R "root:$GROUP" "$new"
 chmod 750 "$new" "$new/sni"
 
 served=()
-add default "$(setting ssl_server_cert_file "")" "$(setting ssl_server_key_file "")" \
+add default "$(setting "$CERT_SETTING" "")" "$(setting "$KEY_SETTING" "")" \
     "$new/default.pem"
 for name in "${names[@]}"; do
     if [[ ! $name =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$ ]]; then
         log "skipping local_name $name: only exact server names are supported"
         continue
     fi
-    add "$name" "$(setting ssl_server_cert_file "$name")" \
-        "$(setting ssl_server_key_file "$name")" "$new/sni/$name.pem"
+    add "$name" "$(setting "$CERT_SETTING" "$name")" \
+        "$(setting "$KEY_SETTING" "$name")" "$new/sni/$name.pem"
     served+=("$name")
 done
 
