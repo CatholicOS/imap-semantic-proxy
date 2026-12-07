@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import ssl
 import time
 from collections.abc import Awaitable, Callable
 
@@ -36,7 +37,14 @@ _REASONS = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Al
 _REASONS[503] = "Service Unavailable"
 
 
-async def check_upstream(host: str, port: int, limit_s: float) -> bool:
+async def check_upstream(
+    host: str,
+    port: int,
+    limit_s: float,
+    *,
+    ssl_context: ssl.SSLContext | None = None,
+    server_hostname: str | None = None,
+) -> bool:
     """Check that Dovecot accepts a connection and greets with ``* OK``.
 
     The check logs out at once, so Dovecot records it as an aborted login.
@@ -45,6 +53,9 @@ async def check_upstream(host: str, port: int, limit_s: float) -> bool:
         host: Upstream host.
         port: Upstream port.
         limit_s: Overall time limit in seconds.
+        ssl_context: Client TLS context when Dovecot uses implicit TLS, as for sessions.
+        server_hostname: Name to verify and send as SNI with ``ssl_context``; defaults to
+            ``host``.
 
     Returns:
         ``True`` if Dovecot answered with an ``OK`` greeting.
@@ -52,11 +63,16 @@ async def check_upstream(host: str, port: int, limit_s: float) -> bool:
     writer: asyncio.StreamWriter | None = None
     try:
         async with asyncio.timeout(limit_s):
-            reader, writer = await asyncio.open_connection(host, port)
+            if ssl_context is None:
+                reader, writer = await asyncio.open_connection(host, port)
+            else:
+                reader, writer = await asyncio.open_connection(
+                    host, port, ssl=ssl_context, server_hostname=server_hostname or host
+                )
             greeting = await reader.readline()
             writer.write(b"h LOGOUT\r\n")
             await writer.drain()
-    except (OSError, TimeoutError):
+    except (OSError, ssl.SSLError, TimeoutError):
         return False
     finally:
         if writer is not None:
@@ -82,6 +98,7 @@ class MonitoringServer:
         config: Config,
         metrics: Metrics,
         semantic_health: Callable[[], Awaitable[bool]] | None = None,
+        upstream_context: ssl.SSLContext | None = None,
     ) -> None:
         """Create the endpoint; call :meth:`start` to bind.
 
@@ -90,10 +107,13 @@ class MonitoringServer:
             metrics: The metrics to expose.
             semantic_health: Checks the semantic API; ``None`` when semantic search is
                 disabled.
+            upstream_context: The client TLS context sessions use for Dovecot, if
+                ``upstream.tls`` is on, so the check connects the same way.
         """
         self.config = config
         self.metrics = metrics
         self._semantic_health = semantic_health
+        self._upstream_context = upstream_context
         self._server: asyncio.Server | None = None
 
     @property
@@ -123,7 +143,13 @@ class MonitoringServer:
         """
         up = self.config.upstream
         timeout = min(self.config.proxy.connection_timeout_s, _CHECK_TIMEOUT_S)
-        upstream_check = check_upstream(up.host, up.port, timeout)
+        upstream_check = check_upstream(
+            up.host,
+            up.port,
+            timeout,
+            ssl_context=self._upstream_context,
+            server_hostname=up.server_hostname,
+        )
         if self._semantic_health is None:
             upstream_ok = await upstream_check
             semantic = "disabled"

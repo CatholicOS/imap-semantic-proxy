@@ -6,11 +6,14 @@ import asyncio
 import json
 import logging
 import socket
+import ssl
 import sys
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import httpx
 import pytest
+import trustme
 
 from imap_semantic_proxy.__main__ import configure_logging
 from imap_semantic_proxy.config import Config, MonitoringConfig, UpstreamConfig
@@ -19,7 +22,7 @@ from imap_semantic_proxy.monitoring.logs import JsonFormatter
 from imap_semantic_proxy.monitoring.metrics import Metrics
 from imap_semantic_proxy.semantic.client import SemanticClient
 from tests.fake_imap import FakeImapServer, make_message
-from tests.helpers import make_config, start_proxy
+from tests.helpers import Upstream, client_context, make_config, start_proxy, write_cert
 from tests.imap_client import ImapClient
 
 # -- metrics ----------------------------------------------------------------------------------
@@ -73,6 +76,13 @@ def test_metrics_render() -> None:
     assert got[h + "_sum"] == pytest.approx(12.31)
     assert got[p + "bytes_received_total"] == 10
     assert got[p + "bytes_sent_total"] == 250
+
+
+def test_api_outcomes_exported_from_start() -> None:
+    # So an error-rate ratio is 0 rather than empty before the first failure.
+    got = samples(Metrics().render())
+    for outcome in ("ok", "error", "timeout"):
+        assert got[f'imap_semantic_proxy_semantic_api_requests_total{{outcome="{outcome}"}}'] == 0
 
 
 def test_metrics_label_escaping() -> None:
@@ -235,6 +245,43 @@ async def test_check_upstream_requires_ok_greeting() -> None:
     finally:
         srv.close()
         await srv.wait_closed()
+
+
+async def test_check_upstream_over_tls(tmp_path: Path) -> None:
+    ca = trustme.CA()
+    cert, key = write_cert(ca, tmp_path)
+    server_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    server_ctx.load_cert_chain(cert, key)
+
+    async def greet(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        w.write(b"* OK ready\r\n")
+        await w.drain()
+        await r.read()
+
+    up = Upstream(greet, ssl_context=server_ctx)
+    port = await up.start()
+    try:
+        ctx = client_context(ca)
+        assert await check_upstream(
+            "127.0.0.1", port, 2, ssl_context=ctx, server_hostname="localhost"
+        )
+        # A plain-text probe of a TLS listener never sees a greeting.
+        assert not await check_upstream("127.0.0.1", port, 0.5)
+        # The endpoint uses the sessions' upstream TLS settings.
+        config = Config(
+            upstream=UpstreamConfig(
+                host="127.0.0.1", port=port, tls=True, server_hostname="localhost"
+            ),
+            monitoring=MonitoringConfig(port=0),
+        )
+        server = MonitoringServer(config, Metrics(), upstream_context=ctx)
+        await server.start()
+        try:
+            assert (await get(server.port, "/health")).json()["upstream"] == "ok"
+        finally:
+            await server.close()
+    finally:
+        await up.stop()
 
 
 async def test_metrics_endpoint_and_errors(fake: FakeImapServer) -> None:

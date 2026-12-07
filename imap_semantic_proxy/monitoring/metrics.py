@@ -11,7 +11,9 @@ import time
 from collections import Counter
 from collections.abc import Callable
 
-__all__ = ["LATENCY_BUCKETS", "Metrics"]
+__all__ = ["API_OUTCOMES", "LATENCY_BUCKETS", "Metrics"]
+
+API_OUTCOMES = ("ok", "error", "timeout")
 
 # Upper bounds, in seconds, of the semantic API latency histogram buckets.
 LATENCY_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
@@ -36,7 +38,8 @@ class Metrics:
         self._connections = 0
         self._rejected = 0
         self._searches: Counter[tuple[str, str]] = Counter()
-        self._api_requests: Counter[str] = Counter()
+        # Every outcome is exported from the start, so ratios over them are 0, not empty.
+        self._api_requests: Counter[str] = Counter(dict.fromkeys(API_OUTCOMES, 0))
         self._latency_counts = [0] * (len(LATENCY_BUCKETS) + 1)  # the last is +Inf
         self._latency_sum = 0.0
         self._bytes_in = 0

@@ -388,3 +388,44 @@ async def test_lookup_never_answered_closes_session(
         await c.close()
     finally:
         await proxy.close()
+
+
+async def test_rejected_lookup_falls_back(
+    fake: FakeImapServer, api: MockApi, proxy: ProxyServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = _Session.cmd_search
+
+    async def reject_lookup(self: _Session, tag: str, args: list, uid: bool) -> None:
+        if tag.startswith("isp"):
+            self.send(f"{tag} NO Lookup refused\r\n")
+        else:
+            await original(self, tag, args, uid)
+
+    monkeypatch.setattr(_Session, "cmd_search", reject_lookup)
+    api.results = hits(("INBOX", 2))
+    c = await session(proxy)
+    resp = await c.command("a1", 'UID SEARCH TEXT "~labour"')
+    assert resp == [b"* SEARCH 1 4\r\n", b"a1 OK Search completed.\r\n"]
+    text = proxy.metrics.render()
+    assert 'searches_total{path="fallback",reason="lookup_rejected"} 1' in text
+    assert "lookup_timeout" not in text
+    await c.close()
+
+
+async def test_bytes_sent_counts_what_the_client_receives(
+    fake: FakeImapServer, api: MockApi, proxy: ProxyServer
+) -> None:
+    api.results = hits(("INBOX", 4), ("INBOX", 2))
+    c = await session(proxy)
+    await c.command("a1", 'UID SEARCH TEXT "~work"')  # diverted lookup + local reply
+    api.results = []
+    await c.command("a2", 'UID SEARCH TEXT "~nothing"')  # local empty reply, no lookup
+    await c.command("a3", 'SEARCH TEXT "labour"')  # forwarded
+    await c.command("z", "LOGOUT")
+    await c.close()
+    sent = [
+        line
+        for line in proxy.metrics.render().splitlines()
+        if line.startswith("imap_semantic_proxy_bytes_sent_total ")
+    ]
+    assert sent == [f"imap_semantic_proxy_bytes_sent_total {len(c.transcript)}"]

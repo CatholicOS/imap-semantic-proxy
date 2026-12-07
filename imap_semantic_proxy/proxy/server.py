@@ -74,6 +74,11 @@ class ProxyServer:
         self._pending: int = 0  # connections completing an implicit TLS handshake
 
     @property
+    def upstream_context(self) -> ssl.SSLContext | None:
+        """The client TLS context for Dovecot, or ``None`` for plain TCP."""
+        return self._upstream_context
+
+    @property
     def implicit_tls(self) -> bool:
         """Whether TLS starts with the first byte of each connection."""
         return self.tls is not None and not self.config.listen.tls.starttls
@@ -229,7 +234,10 @@ async def run(config: Config) -> None:
         await server.start()
         if config.monitoring.enabled:
             monitoring = MonitoringServer(
-                config, server.metrics, semantic.health if semantic is not None else None
+                config,
+                server.metrics,
+                semantic.health if semantic is not None else None,
+                upstream_context=server.upstream_context,
             )
             await monitoring.start()
     except BaseException:

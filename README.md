@@ -85,7 +85,7 @@ The proxy serves an HTTP endpoint on `127.0.0.1:8097` (the `monitoring` section 
   Each check opens and logs out of one IMAP connection, which Dovecot logs as an aborted login.
 - `GET /metrics` answers the Prometheus text format, with metrics prefixed `imap_semantic_proxy_`:
   - `connections_active`, `connections_total` and `connections_rejected_total`.
-  - `searches_total{path, reason}`. `path` is `semantic`, `fallback` or `passthrough`. For fallbacks, `reason` is `api_error`, `api_timeout`, `upstream_busy`, `no_mailbox` or `lookup_timeout`.
+  - `searches_total{path, reason}`. `path` is `semantic`, `fallback` or `passthrough`. For fallbacks, `reason` is `api_error`, `api_timeout`, `upstream_busy`, `no_mailbox`, `lookup_timeout` or `lookup_rejected`.
   - `semantic_api_requests_total{outcome}` and the `semantic_api_latency_seconds` histogram.
   - `bytes_received_total` and `bytes_sent_total`.
 
