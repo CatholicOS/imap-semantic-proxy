@@ -9,8 +9,13 @@
 # /etc/imap-semantic-proxy/tls-source (TLS_CERT_SOURCE=, TLS_KEY_SOURCE=; they may be the
 # same file holding both). The copies go to /etc/imap-semantic-proxy/tls/, owned by root
 # and readable by the service group. A pair that does not match (a renewal caught half
-# way) is not installed; the next change to the sources triggers another run.
+# way) is not installed; the next change to the sources triggers another run. With
+# --reload the proxy is reloaded even if the copies were current, so a reload that failed
+# before is retried.
 set -euo pipefail
+# Runs as root, started from the service's working directory, which the deploy user can
+# write to: never run anything relative to it.
+cd /
 
 ETC=${ISP_ETC:-/etc/imap-semantic-proxy}
 GROUP=${ISP_GROUP:-mail-semantic}
@@ -36,24 +41,30 @@ key_src=$(value TLS_KEY_SOURCE)
 
 dir=$ETC/tls
 install -d -m 750 -o root -g "$GROUP" "$dir"
+# One run at a time (the service start and the watcher can overlap), so the installed key
+# and certificate always come from the same run.
+exec 9>"$ETC/.tls.lock"
+flock -w 300 9 || die "another certificate copy is still running"
 tmp=$(mktemp -d "$dir/.new.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 install -m 640 -o root -g "$GROUP" "$cert_src" "$tmp/cert.pem"
 install -m 640 -o root -g "$GROUP" "$key_src" "$tmp/key.pem"
 
 # Load the pair as the proxy will; refuse a certificate without its key.
-python3 - "$tmp/cert.pem" "$tmp/key.pem" <<'PY' || die "$cert_src and $key_src do not form a valid pair; keeping the current copy"
+python3 -I - "$tmp/cert.pem" "$tmp/key.pem" <<'PY' || die "$cert_src and $key_src do not form a valid pair; keeping the current copy"
 import ssl, sys
 ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(sys.argv[1], sys.argv[2])
 PY
 
 if cmp -s "$tmp/cert.pem" "$dir/cert.pem" && cmp -s "$tmp/key.pem" "$dir/key.pem"; then
     log "certificate unchanged"
-    exit 0
+else
+    mv -f "$tmp/key.pem" "$dir/key.pem"
+    mv -f "$tmp/cert.pem" "$dir/cert.pem"
+    log "installed $(openssl x509 -noout -subject -enddate -in "$dir/cert.pem" 2>/dev/null | tr '\n' ' ' || echo "the certificate")"
 fi
-mv -f "$tmp/key.pem" "$dir/key.pem"
-mv -f "$tmp/cert.pem" "$dir/cert.pem"
-log "installed $(openssl x509 -noout -subject -enddate -in "$dir/cert.pem" 2>/dev/null | tr '\n' ' ' || echo "the certificate")"
+# Release the lock before systemctl: a restart runs this helper again (ExecStartPre).
+exec 9>&-
 
 if [ "$reload" = 1 ]; then
     # Only if it runs; the reload keeps every session open.

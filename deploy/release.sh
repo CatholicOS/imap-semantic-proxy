@@ -73,8 +73,11 @@ rollback() {
     log "rolling back: $*"
     if [ -n "$previous" ]; then
         point_current_at "$previous"
-        restart || true
-        log "current is $(basename "$previous") again"
+        if restart; then
+            log "current is $(basename "$previous") again"
+        else
+            log "warning: current is $(basename "$previous") again, but restarting the proxy failed"
+        fi
     else
         rm -f "$BASE/current"
         log "no previous release; removed the current link"

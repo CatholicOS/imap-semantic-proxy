@@ -17,8 +17,9 @@ section "system"
 run uname -srm
 [ -r /etc/os-release ] && run grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release
 run python3 --version
-python3 -c 'import sys, venv; sys.exit(sys.version_info < (3, 11))' &&
-    echo "  OK: python3 3.11+ with venv" || echo "  PROBLEM: need python3 3.11+ with venv"
+python3 -c 'import sys, venv, ensurepip; sys.exit(sys.version_info < (3, 11))' &&
+    echo "  OK: python3 3.11+ with venv and ensurepip" ||
+    echo "  PROBLEM: need python3 3.11+ with venv and ensurepip (apt install python3-venv)"
 run systemctl --version
 have plesk && run plesk version
 
@@ -66,7 +67,7 @@ else
 fi
 
 section "semantic API"
-run curl -s --max-time 5 http://127.0.0.1:8095/health
+run curl -sS --max-time 5 http://127.0.0.1:8095/health
 run ls -l /etc/mail-semantic-search/api.token
 
 section "users and existing installation"

@@ -833,6 +833,7 @@ class Connection:
                 # _needs_whole_line); observing needs only its start.
                 if complete and self._divert_internal(line):
                     self._activity.touch()  # activity, but not sent to the client
+                    await self._discard_literals(reader, line)
                 else:
                     self._count_out(line)
                     self._observe_response(line)
@@ -924,6 +925,30 @@ class Connection:
                 internal.done.set_result(internal.numbers if ok else None)
             return True
         return False
+
+    async def _discard_literals(self, reader: asyncio.StreamReader, line: bytes) -> None:
+        """Read and drop the literals a diverted response line announces, and their lines.
+
+        A diverted ``* ID`` response may carry its values as literals (``{5}``). Their bytes
+        must not reach the client as if they were the next response.
+        """
+        tail = line[-LITERAL_TAIL:]
+        while (literal := literal_at_end(tail)) is not None:
+            remaining = literal.size
+            while remaining:
+                chunk = await reader.read(min(remaining, _CHUNK_SIZE))
+                if not chunk:
+                    raise asyncio.IncompleteReadError(b"", remaining)
+                remaining -= len(chunk)
+                self._activity.touch()
+            tail = b""
+            done = False
+            while not done:
+                part, done = await read_line_part(reader)
+                if not part:
+                    return
+                self._activity.touch()
+                tail = (tail + part)[-LITERAL_TAIL:]
 
     def _observe_response(self, line: bytes) -> None:
         """Update session and framing state from a response before the client sees it."""

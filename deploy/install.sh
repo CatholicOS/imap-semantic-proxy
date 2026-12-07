@@ -52,7 +52,7 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "run as root"
 command -v curl >/dev/null || die "curl not found"
 command -v systemctl >/dev/null || die "systemd not found"
-python3 -c 'import sys, venv; sys.exit(sys.version_info < (3, 11))' ||
+python3 -c 'import sys, venv, ensurepip; sys.exit(sys.version_info < (3, 11))' ||
     die "python3 3.11+ with the venv module is required (apt install python3-venv)"
 
 # Dovecot's file settings look like "</etc/dovecot/private/ssl-cert-and-key.pem".
@@ -106,7 +106,9 @@ if [ ! -f "$ETC/config.yaml" ]; then
     else
         log "warning: $API_TOKEN_FILE not found; set semantic.token in $ETC/config.yaml"
     fi
-    case $token in *[\"\\]*|'') die "the API token contains characters YAML would need escaped" ;; esac
+    # Inserted with sed into a quoted YAML string: allow only characters safe in both.
+    [[ $token =~ ^[A-Za-z0-9._~+/=-]+$ ]] ||
+        die "the API token is empty or has characters other than A-Z a-z 0-9 . _ ~ + / = -"
     umask 077
     sed "s|@API_TOKEN@|$token|" "$REPO/deploy/config/config.yaml.in" >"$ETC/config.yaml"
     umask 022

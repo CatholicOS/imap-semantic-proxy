@@ -96,7 +96,7 @@ Run a second, temporary instance on a loopback port, in front of Dovecot's exist
 port 143. Dovecot is unchanged and no user traffic goes through it:
 
 ```bash
-sudo sh -c 'sed -e "s/^  host: \"\*\"/  host: \"127.0.0.1\"/" -e "s/^  port: 993/  port: 9993/" \
+sudo sh -c 'umask 077; sed -e "s/^  host: \"\*\"/  host: \"127.0.0.1\"/" -e "s/^  port: 993/  port: 9993/" \
     -e "s/^  port: 10143 .*/  port: 143/" -e "s/forward_client_ip: true/forward_client_ip: false/" \
     -e "s/^  port: 8097/  port: 8098/" /etc/imap-semantic-proxy/config.yaml \
     > /etc/imap-semantic-proxy/test.yaml'

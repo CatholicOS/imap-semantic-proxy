@@ -102,6 +102,28 @@ async def test_refused_id_is_logged_and_session_continues(
         await proxy.close()
 
 
+async def test_id_response_literals_are_not_forwarded(
+    fake: FakeImapServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def literal_id(self: _Session, tag: str, args: list, uid: bool) -> None:
+        self.send(
+            b'* ID ("name" {5}\r\nCaf\xc3\xa9 "vendor" {3}\r\nX{}\r\n)\r\n'
+            + f"{tag} OK ID completed.\r\n".encode()
+        )
+
+    monkeypatch.setattr(_Session, "cmd_id", literal_id)
+    proxy = await forwarding_proxy(fake)
+    try:
+        c = await ImapClient.connect(proxy.port)
+        assert (await c.command("l", "LOGIN alice@example.com secret"))[-1].startswith(b"l OK")
+        assert (await c.command("n", "NOOP")) == [b"n OK NOOP completed.\r\n"]
+        await c.close()
+        transcript = bytes(c.transcript)
+        assert b"Caf" not in transcript and b"vendor" not in transcript
+    finally:
+        await proxy.close()
+
+
 async def test_no_id_by_default(fake: FakeImapServer) -> None:
     proxy = await forwarding_proxy(fake, forward=False)
     try:
