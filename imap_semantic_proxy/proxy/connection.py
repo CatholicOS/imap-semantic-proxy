@@ -930,8 +930,11 @@ class Connection:
         """Read and drop the literals a diverted response line announces, and their lines.
 
         A diverted ``* ID`` response may carry its values as literals (``{5}``). Their bytes
-        must not reach the client as if they were the next response.
+        must not reach the client as if they were the next response. Status responses
+        (the tagged completion) carry no literals: a ``{N}`` in their text is just text.
         """
+        if _STATUS_RESPONSE_RE.match(line):
+            return
         tail = line[-LITERAL_TAIL:]
         while (literal := literal_at_end(tail)) is not None:
             remaining = literal.size

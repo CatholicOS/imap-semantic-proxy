@@ -124,6 +124,26 @@ async def test_id_response_literals_are_not_forwarded(
         await proxy.close()
 
 
+async def test_id_completion_text_is_not_a_literal(
+    fake: FakeImapServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``{5}`` at the end of the tagged completion's text announces nothing."""
+
+    async def braces(self: _Session, tag: str, args: list, uid: bool) -> None:
+        self.send(f'* ID ("name" "Fake")\r\n{tag} OK ID completed {{5}}\r\n')
+
+    monkeypatch.setattr(_Session, "cmd_id", braces)
+    proxy = await forwarding_proxy(fake)
+    try:
+        c = await ImapClient.connect(proxy.port)
+        login = await asyncio.wait_for(c.command("l", "LOGIN alice@example.com secret"), 5)
+        assert login[-1].startswith(b"l OK")
+        assert (await c.command("n", "NOOP")) == [b"n OK NOOP completed.\r\n"]
+        await c.close()
+    finally:
+        await proxy.close()
+
+
 async def test_no_id_by_default(fake: FakeImapServer) -> None:
     proxy = await forwarding_proxy(fake, forward=False)
     try:
