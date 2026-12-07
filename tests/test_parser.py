@@ -381,6 +381,15 @@ def test_other_criteria_become_filters() -> None:
         (b'a1 SEARCH NOT TEXT "~x"\r\n', b'a1 SEARCH NOT TEXT "x"\r\n'),
         (b'a1 SEARCH OR TEXT "~x" FROM bob\r\n', b'a1 SEARCH OR TEXT "x" FROM bob\r\n'),
         (b'a1 SEARCH (SEEN TEXT "~x")\r\n', b'a1 SEARCH (SEEN TEXT "x")\r\n'),
+        # Different queries ORed together.
+        (
+            b'a1 SEARCH OR SUBJECT "~labour" BODY "~wages"\r\n',
+            b'a1 SEARCH OR SUBJECT "labour" BODY "wages"\r\n',
+        ),
+        (
+            b"a1 SEARCH OR OR SUBJECT ~a FROM ~a BODY ~b\r\n",
+            b"a1 SEARCH OR OR SUBJECT a FROM a BODY b\r\n",
+        ),
         # Two separate semantic criteria.
         (b"a1 SEARCH SUBJECT ~x BODY ~y\r\n", b"a1 SEARCH SUBJECT x BODY y\r\n"),
         # A key whose operands are unknown could filter anything.

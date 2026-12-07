@@ -484,7 +484,7 @@ def _text_operands(tokens: tuple[Token, ...]) -> Iterator[Token]:
 class _Criterion:
     """What :func:`_criterion` learned about one search key and its operands."""
 
-    semantic: bool  # a ``~`` trigger, or an OR / parenthesized tree of nothing but triggers
+    semantic: bool  # a ``~`` trigger, or an OR / parenthesized tree of triggers, one query
     triggered: bool  # contains a ``~`` trigger somewhere
     first: Token | None  # the first trigger operand, if ``semantic``
 
@@ -531,7 +531,14 @@ def _criterion(
         if right is None:
             return None
         a, b = left[0], right[0]
-        semantic = a.semantic and b.semantic
+        # The same query over several fields; different queries cannot be answered as one.
+        semantic = (
+            a.semantic
+            and b.semantic
+            and a.first is not None
+            and b.first is not None
+            and _string_value(a.first) == _string_value(b.first)
+        )
         return _Criterion(semantic, a.triggered or b.triggered, a.first if semantic else None), (
             right[1]
         )
@@ -555,8 +562,9 @@ def _split_semantic(
     """Split search criteria into the semantic query and the criteria that filter it.
 
     The criteria are ANDed together. Exactly one of them must be semantic: a ``~`` trigger,
-    or an OR / parenthesized tree of nothing but triggers (the same query over several
-    fields). The others become filters, and must not contain a trigger themselves.
+    or an OR / parenthesized tree of nothing but triggers that all carry the same query (one
+    query over several fields). The others become filters, and must not contain a trigger
+    themselves.
 
     Returns:
         The first trigger operand and the filter tokens, or ``None`` if the command must be
