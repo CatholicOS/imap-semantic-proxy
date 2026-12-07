@@ -1,0 +1,12 @@
+# Watches the mail certificate and key that Plesk renews. install.sh replaces the
+# @TLS_CERT_SOURCE@ and @TLS_KEY_SOURCE@ placeholders with the paths Dovecot uses.
+[Unit]
+Description=Watch the mail certificate for imap-semantic-proxy
+
+[Path]
+PathChanged=@TLS_CERT_SOURCE@
+PathChanged=@TLS_KEY_SOURCE@
+Unit=imap-semantic-proxy-cert.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Copy the mail certificate and key to where imap-semantic-proxy can read them.
+#
+#   imap-semantic-proxy-cert [--reload]
+#
+# Installed by deploy/install.sh as /usr/local/sbin/imap-semantic-proxy-cert and run as
+# root: by the service before it starts (ExecStartPre=+), and with --reload by
+# imap-semantic-proxy-cert.service when the certificate changes. The sources are read from
+# /etc/imap-semantic-proxy/tls-source (TLS_CERT_SOURCE=, TLS_KEY_SOURCE=; they may be the
+# same file holding both). The copies go to /etc/imap-semantic-proxy/tls/, owned by root
+# and readable by the service group. A pair that does not match (a renewal caught half
+# way) is not installed; the next change to the sources triggers another run.
+set -euo pipefail
+
+ETC=${ISP_ETC:-/etc/imap-semantic-proxy}
+GROUP=${ISP_GROUP:-mail-semantic}
+UNIT=imap-semantic-proxy.service
+
+log() { printf 'imap-semantic-proxy-cert: %s\n' "$*" >&2; }
+die() { log "error: $*"; exit 1; }
+
+reload=0
+case ${1-} in
+    --reload) reload=1 ;;
+    "") ;;
+    *) die "usage: imap-semantic-proxy-cert [--reload]" ;;
+esac
+
+value() { sed -n "s/^$1=//p" "$ETC/tls-source" | tail -1; }
+[ -f "$ETC/tls-source" ] || die "$ETC/tls-source is missing (run deploy/install.sh)"
+cert_src=$(value TLS_CERT_SOURCE)
+key_src=$(value TLS_KEY_SOURCE)
+[ -n "$cert_src" ] && [ -n "$key_src" ] || die "$ETC/tls-source lacks TLS_CERT_SOURCE or TLS_KEY_SOURCE"
+[ -r "$cert_src" ] || die "cannot read $cert_src"
+[ -r "$key_src" ] || die "cannot read $key_src"
+
+dir=$ETC/tls
+install -d -m 750 -o root -g "$GROUP" "$dir"
+tmp=$(mktemp -d "$dir/.new.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+install -m 640 -o root -g "$GROUP" "$cert_src" "$tmp/cert.pem"
+install -m 640 -o root -g "$GROUP" "$key_src" "$tmp/key.pem"
+
+# Load the pair as the proxy will; refuse a certificate without its key.
+python3 - "$tmp/cert.pem" "$tmp/key.pem" <<'PY' || die "$cert_src and $key_src do not form a valid pair; keeping the current copy"
+import ssl, sys
+ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(sys.argv[1], sys.argv[2])
+PY
+
+if cmp -s "$tmp/cert.pem" "$dir/cert.pem" && cmp -s "$tmp/key.pem" "$dir/key.pem"; then
+    log "certificate unchanged"
+    exit 0
+fi
+mv -f "$tmp/key.pem" "$dir/key.pem"
+mv -f "$tmp/cert.pem" "$dir/cert.pem"
+log "installed $(openssl x509 -noout -subject -enddate -in "$dir/cert.pem" 2>/dev/null | tr '\n' ' ' || echo "the certificate")"
+
+if [ "$reload" = 1 ]; then
+    # Only if it runs; the reload keeps every session open.
+    systemctl try-reload-or-restart "$UNIT"
+fi

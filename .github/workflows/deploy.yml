@@ -1,0 +1,73 @@
+# Deploys a version tag (v1.2.3) to the server, after CI passes.
+#
+# Configure once per repository (Settings > Secrets and variables > Actions):
+#   variables  DEPLOY_HOST         server name, e.g. mail.example.com
+#              DEPLOY_USER         optional, default imap-proxy-deploy
+#   secrets    DEPLOY_SSH_KEY      private key whose public half was given to
+#                                  deploy/install.sh --deploy-key
+#              DEPLOY_KNOWN_HOSTS  output of `ssh-keyscan DEPLOY_HOST`
+# Without DEPLOY_HOST (e.g. in a fork that has not set it up) the deploy job is skipped.
+#
+# A release restarts the proxy if it runs, which ends open IMAP sessions (clients
+# reconnect). Before the cutover the proxy is not running and a release only installs.
+name: Deploy
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to deploy again (e.g. to roll back)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    with:
+      # Test the commit that is deployed, resolved as a tag only (never a same-named branch).
+      ref: refs/tags/${{ inputs.tag || github.ref_name }}
+
+  deploy:
+    needs: ci
+    if: vars.DEPLOY_HOST != ''
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      USER_AT_HOST: ${{ vars.DEPLOY_USER || 'imap-proxy-deploy' }}@${{ vars.DEPLOY_HOST }}
+    steps:
+      - name: Check the tag name
+        run: '[[ "$TAG" =~ ^v[0-9A-Za-z._+-]+$ ]] || { echo "not a version tag: $TAG"; exit 1; }'
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - name: Build release tarball
+        run: |
+          # The checkout must be exactly the tagged commit.
+          git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG"
+          [ "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$TAG^{commit}")" ]
+          git archive --format=tar.gz -o "release-$TAG.tar.gz" HEAD
+      - name: SSH setup
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_deploy
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_deploy ~/.ssh/known_hosts
+      - name: Upload and release
+        run: |
+          ssh_opts=(-i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes)
+          remote=/opt/imap-semantic-proxy/incoming/release-$TAG.tar.gz
+          scp "${ssh_opts[@]}" "release-$TAG.tar.gz" "$USER_AT_HOST:$remote"
+          ssh "${ssh_opts[@]}" "$USER_AT_HOST" \
+            "tar -xzf '$remote' -O deploy/release.sh | bash -s -- '$remote' '$TAG'"

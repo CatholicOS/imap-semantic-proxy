@@ -266,3 +266,17 @@ def test_forward_client_ip_and_listen_all() -> None:
     assert not parse_config({}).upstream.forward_client_ip
     with pytest.raises(ConfigError):
         parse_config({"upstream": {"forward_client_ip": "yes"}})
+
+
+def test_production_template_renders_valid_config(tmp_path: Path) -> None:
+    template = EXAMPLE.parent.parent / "deploy" / "config" / "config.yaml.in"
+    rendered = tmp_path / "config.yaml"
+    rendered.write_text(template.read_text().replace("@API_TOKEN@", "s3cret"))
+    config = load_config(rendered)
+    assert (config.listen.host, config.listen.port) == ("*", 993)
+    assert config.listen.tls.enabled and not config.listen.tls.starttls
+    assert (config.upstream.host, config.upstream.port) == ("127.0.0.1", 10143)
+    assert config.upstream.forward_client_ip
+    assert config.semantic.token == "s3cret"
+    assert (config.monitoring.host, config.monitoring.port) == ("127.0.0.1", 8097)
+    assert config.log_format == "json"

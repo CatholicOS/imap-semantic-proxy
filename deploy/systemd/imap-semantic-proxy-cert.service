@@ -1,0 +1,8 @@
+# Started by imap-semantic-proxy-cert.path when the mail certificate changes: copies it
+# for the proxy and reloads the proxy (no dropped connections) if it is running.
+[Unit]
+Description=Copy the renewed mail certificate for imap-semantic-proxy and reload it
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/imap-semantic-proxy-cert --reload
