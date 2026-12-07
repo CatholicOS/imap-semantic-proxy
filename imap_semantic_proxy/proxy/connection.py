@@ -414,6 +414,9 @@ class Connection:
         if name == "COMPRESS":
             await self._reply(tag, b"NO [CANNOT] COMPRESS is not available")
             return True
+        if name == "ID" and self.config.upstream.forward_client_ip:
+            await self._answer_id(tag, line)
+            return True
         if name in ("LOGIN", "AUTHENTICATE") and self._tls_required:
             await self._reply(tag, b"NO [PRIVACYREQUIRED] Use STARTTLS first")
             # Preserve framing: the refused command may carry a literal.  If we do not
@@ -565,6 +568,31 @@ class Connection:
             extra={"event": "search", "conn": self.id, "path": "fallback", "reason": reason},
         )
         raise _Fallback(reason)
+
+    async def _answer_id(self, tag: str, line: bytes) -> None:
+        """Answer a client's ``ID`` locally while the proxy forwards the client's address.
+
+        Dovecot trusts ``x-`` fields in ``ID`` from the proxy's address, so a client ``ID``
+        must not reach it: ``x-originating-ip`` would replace the address the proxy sent
+        (evading authentication penalties and fail2ban), and ``x-forward-*`` would pass
+        values into authentication. RFC 2971 lets a server answer ``ID NIL``.
+        """
+        try:
+            data = await read_command(
+                self.client.reader,
+                line,
+                on_continuation=self._send_continuation,
+                max_size=_MAX_CAPTURE,
+                on_progress=self._activity.touch,
+            )
+        except CommandTooLargeError:
+            await self._reply(tag, b"BAD Command too large")
+            raise _ClosedError from None
+        self._count_in(data[len(line) :])
+        self.state.on_local(tag)
+        async with self._client_lock:
+            self._write_client(b"* ID NIL\r\n" + tagged(tag, "OK", "ID completed"))
+            await self.client.writer.drain()
 
     def _send_client_id(self) -> None:
         """Tell Dovecot the client's real address with ``ID`` (RFC 2971), before any login.

@@ -53,6 +53,36 @@ async def test_client_address_sent_before_login(fake: FakeImapServer) -> None:
         await proxy.close()
 
 
+async def test_client_id_never_reaches_dovecot(fake: FakeImapServer) -> None:
+    """Dovecot trusts x- fields from the proxy, so a client ID could spoof its address."""
+    proxy = await forwarding_proxy(fake)
+    try:
+        c = await ImapClient.connect(proxy.port)
+        resp = await c.command("i1", 'ID ("x-originating-ip" "10.9.8.7")')
+        assert resp == [b"* ID NIL\r\n", b"i1 OK ID completed\r\n"]
+        # With a synchronizing literal, the literal is consumed too.
+        resp = await c.command_with_literal("i2", b'ID ("x-forward-x" ', b"v", b")")
+        assert resp[0].startswith(b"+")
+        assert resp[1:] == [b"* ID NIL\r\n", b"i2 OK ID completed\r\n"]
+        assert (await c.command("l", "LOGIN alice@example.com secret"))[-1].startswith(b"l OK")
+        await c.close()
+        sent = [cmd for cmd in fake.received if b" ID " in cmd]
+        assert len(sent) == 1 and sent[0].startswith(b"isp")  # only the proxy's own
+    finally:
+        await proxy.close()
+
+
+async def test_client_id_forwarded_when_not_forwarding_address(fake: FakeImapServer) -> None:
+    proxy = await forwarding_proxy(fake, forward=False)
+    try:
+        c = await ImapClient.connect(proxy.port)
+        resp = await c.command("i1", 'ID ("name" "Thunderbird")')
+        assert resp[-1] == b"i1 OK ID completed.\r\n"  # Dovecot's answer
+        await c.close()
+    finally:
+        await proxy.close()
+
+
 async def test_refused_id_is_logged_and_session_continues(
     fake: FakeImapServer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
