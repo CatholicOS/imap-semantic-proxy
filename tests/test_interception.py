@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
@@ -100,6 +101,23 @@ async def test_uid_search_semantic(fake: FakeImapServer, api: MockApi, proxy: Pr
     assert api.requests == [{"user": USER, "query": "papal encyclicals on work", "limit": 50}]
     # Dovecot never saw the ~ query, only the proxy's UID lookup.
     assert search_commands(fake) == [b"UID SEARCH UID 2,4,99\r\n"]
+    await c.close()
+    text = proxy.metrics.render()
+    assert 'imap_semantic_proxy_searches_total{path="semantic"} 1\n' in text
+    assert 'imap_semantic_proxy_semantic_api_requests_total{outcome="ok"} 1\n' in text
+
+
+async def test_semantic_search_log_fields(
+    api: MockApi, proxy: ProxyServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    api.results = hits(("INBOX", 4), ("Archive", 1), ("INBOX", 99))
+    c = await session(proxy)
+    with caplog.at_level(logging.INFO, logger="imap_semantic_proxy"):
+        await c.command("a1", 'UID SEARCH TEXT "~papal encyclicals"')
+    (record,) = [r for r in caplog.records if getattr(r, "event", None) == "search"]
+    assert (record.path, record.hits, record.in_mailbox, record.matched) == ("semantic", 3, 2, 1)
+    assert record.api_ms >= 0
+    assert "papal" not in record.getMessage()  # queries are never logged
     await c.close()
 
 
@@ -288,6 +306,9 @@ async def test_fallback_waits_for_timed_out_lookup(
         # The fallback's own result reaches the client; the lookup's late one does not.
         assert resp == [b"* SEARCH 1 4\r\n", b"a1 OK Search completed.\r\n"]
         assert (await c.command("n", "NOOP")) == [b"n OK NOOP completed.\r\n"]
+        assert 'searches_total{path="fallback",reason="lookup_timeout"} 1' in (
+            proxy.metrics.render()
+        )
         await c.close()
     finally:
         await proxy.close()

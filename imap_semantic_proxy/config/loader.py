@@ -19,6 +19,7 @@ __all__ = [
     "Config",
     "ConfigError",
     "ListenConfig",
+    "MonitoringConfig",
     "ProxyConfig",
     "SemanticConfig",
     "TLSConfig",
@@ -124,6 +125,22 @@ class ProxyConfig:
 
 
 @dataclass(frozen=True)
+class MonitoringConfig:
+    """The HTTP endpoint for health checks and metrics.
+
+    Attributes:
+        enabled: Whether to serve ``/health`` and ``/metrics``.
+        host: Interface address to bind. The endpoint has no authentication: keep it on
+            loopback.
+        port: TCP port to bind.
+    """
+
+    enabled: bool = True
+    host: str = "127.0.0.1"
+    port: int = 8097
+
+
+@dataclass(frozen=True)
 class Config:
     """Complete proxy configuration.
 
@@ -132,17 +149,22 @@ class Config:
         upstream: Upstream Dovecot settings.
         semantic: Semantic search API settings.
         proxy: Connection management limits.
+        monitoring: Health and metrics endpoint settings.
         log_level: Logging level name for the root logger.
+        log_format: ``text`` for human-readable lines, ``json`` for one JSON object per line.
     """
 
     listen: ListenConfig = field(default_factory=ListenConfig)
     upstream: UpstreamConfig = field(default_factory=UpstreamConfig)
     semantic: SemanticConfig = field(default_factory=SemanticConfig)
     proxy: ProxyConfig = field(default_factory=ProxyConfig)
+    monitoring: MonitoringConfig = field(default_factory=MonitoringConfig)
     log_level: str = "INFO"
+    log_format: str = "text"
 
 
 _LOG_LEVELS = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"}
+_LOG_FORMATS = {"text", "json"}
 
 
 _MERGE_TAG = "tag:yaml.org,2002:merge"
@@ -255,7 +277,11 @@ def parse_config(data: Any) -> Config:
         ConfigError: If a value has the wrong type or range, or an unknown key is present.
     """
     root = _mapping(data, "config")
-    _reject_unknown(root, {"listen", "upstream", "semantic", "proxy", "log_level"}, "config")
+    _reject_unknown(
+        root,
+        {"listen", "upstream", "semantic", "proxy", "monitoring", "log_level", "log_format"},
+        "config",
+    )
 
     listen_raw = _mapping(root.get("listen", {}), "listen")
     _reject_unknown(listen_raw, {"host", "port", "tls"}, "listen")
@@ -331,12 +357,29 @@ def parse_config(data: Any) -> Config:
         ),
     )
 
+    mon_raw = _mapping(root.get("monitoring", {}), "monitoring")
+    _reject_unknown(mon_raw, {"enabled", "host", "port"}, "monitoring")
+    monitoring = MonitoringConfig(
+        enabled=_bool(mon_raw.get("enabled", MonitoringConfig.enabled), "monitoring.enabled"),
+        host=_str(mon_raw.get("host", MonitoringConfig.host), "monitoring.host"),
+        port=_port(mon_raw.get("port", MonitoringConfig.port), "monitoring.port"),
+    )
+
     log_level = _str(root.get("log_level", Config.log_level), "log_level").upper()
     if log_level not in _LOG_LEVELS:
         raise ConfigError(f"log_level must be one of {sorted(_LOG_LEVELS)}")
+    log_format = _str(root.get("log_format", Config.log_format), "log_format").lower()
+    if log_format not in _LOG_FORMATS:
+        raise ConfigError(f"log_format must be one of {sorted(_LOG_FORMATS)}")
 
     return Config(
-        listen=listen, upstream=upstream, semantic=semantic, proxy=proxy, log_level=log_level
+        listen=listen,
+        upstream=upstream,
+        semantic=semantic,
+        proxy=proxy,
+        monitoring=monitoring,
+        log_level=log_level,
+        log_format=log_format,
     )
 
 

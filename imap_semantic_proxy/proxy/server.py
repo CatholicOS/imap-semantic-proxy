@@ -9,6 +9,8 @@ import signal
 import ssl
 
 from imap_semantic_proxy.config import Config
+from imap_semantic_proxy.monitoring.http import MonitoringServer
+from imap_semantic_proxy.monitoring.metrics import Metrics
 from imap_semantic_proxy.proxy.connection import Connection
 from imap_semantic_proxy.proxy.tls import ServerTLS, build_upstream_context, upgrade_to_tls
 from imap_semantic_proxy.semantic.client import SemanticClient
@@ -27,18 +29,21 @@ class ProxyServer:
         semantic: Semantic API client shared by all connections, or ``None`` for a fully
             transparent proxy.
         connections: Connections currently being served.
+        metrics: Metrics shared by all connections.
     """
 
     config: Config
     tls: ServerTLS | None
     semantic: SemanticClient | None
     connections: set[Connection]
+    metrics: Metrics
 
     def __init__(
         self,
         config: Config,
         tls: ServerTLS | None = None,
         semantic: SemanticClient | None = None,
+        metrics: Metrics | None = None,
     ) -> None:
         """Create a server; call :meth:`start` to bind.
 
@@ -49,6 +54,7 @@ class ProxyServer:
                 When omitted, it is built from ``config.listen.tls``, so a configured
                 certificate is never ignored.
             semantic: Semantic API client for ``~`` searches. The caller owns it and closes it.
+            metrics: Metrics to update; a new set when omitted.
 
         Raises:
             OSError: If a configured certificate or key cannot be read.
@@ -58,6 +64,8 @@ class ProxyServer:
         self.tls = tls if tls is not None else ServerTLS.from_config(config)
         self.semantic = semantic
         self.connections = set()
+        self.metrics = metrics if metrics is not None else Metrics()
+        self.metrics.active_connections = lambda: len(self.connections)
         self._upstream_context = build_upstream_context(config.upstream)
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[None]] = set()
@@ -139,6 +147,7 @@ class ProxyServer:
         # Admission: count established sessions + connections currently in a TLS handshake.
         if len(self.connections) + self._pending >= self.config.proxy.max_connections:
             logger.warning("connection limit (%d) reached", self.config.proxy.max_connections)
+            self.metrics.connection_rejected()
             if not self.implicit_tls:
                 # Plain / STARTTLS connections: send a readable rejection before closing.
                 with contextlib.suppress(Exception):
@@ -185,7 +194,9 @@ class ProxyServer:
                 ),
                 upstream_context=self._upstream_context,
                 semantic=self.semantic,
+                metrics=self.metrics,
             )
+            self.metrics.connection_opened()
             self.connections.add(conn)
             self._connections_drained.clear()
             try:
@@ -211,10 +222,19 @@ async def run(config: Config) -> None:
             "semantic API at %s is not healthy; ~ searches will fall back to Dovecot until it is",
             config.semantic.url,
         )
+    server: ProxyServer | None = None
+    monitoring: MonitoringServer | None = None
     try:
         server = ProxyServer(config, semantic=semantic)
         await server.start()
+        if config.monitoring.enabled:
+            monitoring = MonitoringServer(
+                config, server.metrics, semantic.health if semantic is not None else None
+            )
+            await monitoring.start()
     except BaseException:
+        if server is not None:
+            await server.close()
         if semantic is not None:
             await semantic.aclose()
         raise
@@ -229,6 +249,8 @@ async def run(config: Config) -> None:
         await stop.wait()
         logger.info("shutting down")
     finally:
+        if monitoring is not None:
+            await monitoring.close()
         await server.close()
         if semantic is not None:
             await semantic.aclose()

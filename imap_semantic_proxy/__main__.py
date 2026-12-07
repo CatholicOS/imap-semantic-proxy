@@ -9,6 +9,7 @@ import sys
 from collections.abc import Sequence
 
 from imap_semantic_proxy.config import Config, ConfigError, load_config
+from imap_semantic_proxy.monitoring.logs import JsonFormatter
 from imap_semantic_proxy.proxy.server import run
 
 logger = logging.getLogger("imap_semantic_proxy")
@@ -41,16 +42,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def configure_logging(config: Config) -> None:
-    """Configure stdlib logging to stderr at the configured level.
+    """Configure stdlib logging to stderr at the configured level and format.
 
     Args:
         config: The loaded configuration.
     """
-    logging.basicConfig(
-        level=config.log_level,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        stream=sys.stderr,
-    )
+    handler = logging.StreamHandler(sys.stderr)
+    if config.log_format == "json":
+        handler.setFormatter(JsonFormatter())
+    else:
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.basicConfig(level=config.log_level, handlers=[handler])
     if config.log_level != "DEBUG":
         # httpx logs every request at INFO; one line per search is noise in production.
         logging.getLogger("httpx").setLevel(logging.WARNING)

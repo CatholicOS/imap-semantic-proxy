@@ -19,13 +19,17 @@ import httpx
 
 from imap_semantic_proxy.config import SemanticConfig
 
-__all__ = ["SemanticClient", "SemanticResult", "SemanticSearchError"]
+__all__ = ["SemanticClient", "SemanticResult", "SemanticSearchError", "SemanticTimeoutError"]
 
 logger = logging.getLogger(__name__)
 
 
 class SemanticSearchError(Exception):
     """The semantic search API could not answer a request."""
+
+
+class SemanticTimeoutError(SemanticSearchError):
+    """The semantic search API did not answer within the timeout."""
 
 
 @dataclass(frozen=True)
@@ -169,7 +173,7 @@ class SemanticClient:
                     **kwargs,
                 )
         except (TimeoutError, httpx.TimeoutException) as exc:
-            raise SemanticSearchError(f"{method} {path} timed out") from exc
+            raise SemanticTimeoutError(f"{method} {path} timed out") from exc
         except httpx.HTTPError as exc:
             raise SemanticSearchError(f"{method} {path} failed: {exc!r}") from exc
         if response.status_code // 100 != 2:

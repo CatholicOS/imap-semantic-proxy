@@ -34,4 +34,12 @@ proxy:
   idle_timeout_s: 1800
   max_connections: 500
 
+# HTTP endpoint for health checks (GET /health) and Prometheus metrics (GET /metrics).
+# It has no authentication: keep it on loopback.
+monitoring:
+  enabled: true
+  host: "127.0.0.1"
+  port: 8097   # the semantic API uses 8095 and the embedder 8096
+
 log_level: "INFO"
+log_format: "text"   # "json": one JSON object per line, with structured fields
