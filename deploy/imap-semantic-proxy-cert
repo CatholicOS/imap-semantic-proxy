@@ -40,8 +40,9 @@ case ${1-} in
 esac
 
 # Dovecot 2.4 names the certificate settings ssl_server_cert_file / ssl_server_key_file;
-# 2.3 named them ssl_cert / ssl_key and wrote file settings as "<path".
-if "$DOVECONF" -h ssl_server_cert_file >/dev/null 2>&1; then
+# 2.3 named them ssl_cert / ssl_key and wrote file settings as "<path". Dovecot 2.3 can
+# answer an unknown setting with success and no output, so only a value counts.
+if [ -n "$("$DOVECONF" -h ssl_server_cert_file 2>/dev/null)" ]; then
     CERT_SETTING=ssl_server_cert_file KEY_SETTING=ssl_server_key_file
 else
     CERT_SETTING=ssl_cert KEY_SETTING=ssl_key

@@ -36,7 +36,8 @@ if have doveconf; then
     doveconf -n 2>/dev/null | awk '$1 == "local_name" && $NF == "{" { print "    " $2 }'
     run grep -n 'include' /etc/dovecot/dovecot.conf
     run ls -l /etc/dovecot/conf.d/
-    cert=$(doveconf -h ssl_server_cert_file 2>/dev/null || doveconf -h ssl_cert 2>/dev/null)
+    cert=$(doveconf -h ssl_server_cert_file 2>/dev/null)
+    [ -n "$cert" ] || cert=$(doveconf -h ssl_cert 2>/dev/null)
     cert=${cert#<}
     if [ -n "$cert" ] && [ -r "$cert" ] && have openssl; then
         echo "  default certificate $cert:"
