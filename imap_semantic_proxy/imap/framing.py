@@ -13,10 +13,24 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-__all__ = ["LineTooLongError", "LiteralSpec", "command_head", "literal_at_end", "read_line"]
+__all__ = [
+    "LITERAL_TAIL",
+    "LineTooLongError",
+    "LiteralSpec",
+    "command_head",
+    "literal_at_end",
+    "read_line",
+    "read_line_part",
+]
 
 # A literal marker is a token of its own: it starts the line or follows a space or "(".
 _LITERAL_RE = re.compile(rb"(?:^|(?<=[ (]))~?\{(\d{1,19})([+-]?)\}\r?\n\Z")
+
+
+# Enough of a line's end to find a literal marker in it, and the character before the marker:
+# "~{" + 19 digits + "+}" + CRLF is 25 bytes. A longer tail also keeps the regex's "^"
+# alternative from matching at the start of a tail cut out of a longer line.
+LITERAL_TAIL = 32
 
 
 class LineTooLongError(ValueError):
@@ -79,15 +93,7 @@ async def read_line(
     parts: list[bytes] = []
     total = 0
     while True:
-        try:
-            part = await reader.readuntil(b"\n")
-            done = True
-        except asyncio.LimitOverrunError as exc:
-            part = await reader.readexactly(max(exc.consumed, 1))
-            done = False
-        except asyncio.IncompleteReadError as exc:
-            part = exc.partial
-            done = True
+        part, done = await read_line_part(reader)
         parts.append(part)
         total += len(part)
         if on_progress is not None:
@@ -96,6 +102,25 @@ async def read_line(
             raise LineTooLongError(f"line exceeds {max_len} bytes")
         if done:
             return b"".join(parts)
+
+
+async def read_line_part(reader: asyncio.StreamReader) -> tuple[bytes, bool]:
+    """Read the next part of a line, at most about one buffer limit of it.
+
+    Args:
+        reader: The stream to read from.
+
+    Returns:
+        ``(part, done)``. ``done`` is ``True`` when ``part`` ends the line: it ends in the line
+        feed, or EOF arrived (``part`` is then the partial rest of the line, or ``b""``).
+        Otherwise the line continues in the next part.
+    """
+    try:
+        return await reader.readuntil(b"\n"), True
+    except asyncio.LimitOverrunError as exc:
+        return await reader.readexactly(max(exc.consumed, 1)), False
+    except asyncio.IncompleteReadError as exc:
+        return exc.partial, True
 
 
 # tag = 1*<ASTRING-CHAR except "+"> (RFC 3501 section 9)

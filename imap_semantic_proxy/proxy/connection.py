@@ -3,7 +3,9 @@
 Both directions are relayed one protocol element at a time: a line, plus any literal data it
 announces, is forwarded unchanged. Framing does not change the bytes on the wire. It gives the
 proxy safe points where it can answer a command itself (STARTTLS, semantic SEARCH) or rewrite a
-response line (capability lists) without splitting another response.
+response line (capability lists) without splitting another response. Long upstream data lines
+(``* SEARCH``, ``* FETCH`` ...) are streamed in parts, so memory does not grow with them; only
+lines the proxy must inspect whole are read whole, up to a fixed limit.
 
 Semantic search
     A ``SEARCH`` / ``UID SEARCH`` whose search key starts with ``~`` is answered by the proxy
@@ -35,7 +37,13 @@ from dataclasses import dataclass, field
 
 from imap_semantic_proxy.config import Config
 from imap_semantic_proxy.imap.capability import CapabilityPolicy, rewrite_capabilities
-from imap_semantic_proxy.imap.framing import command_head, literal_at_end, read_line
+from imap_semantic_proxy.imap.framing import (
+    LITERAL_TAIL,
+    command_head,
+    literal_at_end,
+    read_line,
+    read_line_part,
+)
 from imap_semantic_proxy.imap.parser import (
     CommandTooLargeError,
     ParseError,
@@ -66,6 +74,9 @@ _MAX_CAPTURE = 64 * 1024  # largest tracked command (LOGIN, SELECT, ...) kept fo
 _CONTINUATION_COMMANDS = frozenset({"AUTHENTICATE", "IDLE"})
 _SEARCH_COMMANDS = frozenset({"SEARCH", "UID SEARCH"})
 _MAX_SEARCH_COMMAND = 1024 * 1024
+# Largest upstream response line the proxy reads whole (see _needs_whole_line). Tagged
+# completions echo the client's tag, which can be nearly as long as a client line.
+_MAX_WHOLE_RESPONSE_LINE = 2 * _MAX_CLIENT_LINE
 _ids = itertools.count(1)
 
 # Status responses whose free-form text may legally contain ``{N}`` but that cannot
@@ -78,6 +89,16 @@ _STATUS_RESPONSE_RE = re.compile(
 )
 
 _PREAUTH_RE = re.compile(rb"^\*\s+PREAUTH\b", re.IGNORECASE)
+
+# The response name of an untagged response, after an optional number ("* 3 FETCH ...").
+_UNTAGGED_NAME_RE = re.compile(rb"^\* (?:\d+ )?([A-Za-z][A-Za-z0-9.-]*)(?=[ (\r\n])")
+# Untagged responses read whole: status responses (state tracking, [CAPABILITY] codes) and
+# capability lists (rewritten).
+_WHOLE_UNTAGGED = frozenset({b"OK", b"NO", b"BAD", b"BYE", b"PREAUTH", b"CAPABILITY"})
+
+
+class _ResponseTooLongError(Exception):
+    """Internal: an upstream line the proxy must read whole exceeds its limit."""
 
 
 @dataclass
@@ -656,7 +677,7 @@ class Connection:
         assert self.upstream is not None
         reader = self.upstream.reader
         try:
-            greeting = await self._read_upstream_line(reader)
+            greeting, complete = await self._read_response_line(reader)
             if self._tls_required and _PREAUTH_RE.match(greeting):
                 # The session would start authenticated over plain text, and STARTTLS is
                 # only valid before authentication, so it could never be encrypted.
@@ -667,16 +688,75 @@ class Connection:
             line = greeting
             while line:
                 self._count_out(line)
-                if not self._divert_internal(line):
+                # A line read only in part is never one the proxy diverts (see
+                # _needs_whole_line); observing needs only its start.
+                if not (complete and self._divert_internal(line)):
                     self._observe_response(line)
                     async with self._client_lock:
                         # Stays set if forwarding is interrupted part-way through the response.
                         self._response_open = True
-                        await self._forward_response(reader, line)
+                        await self._forward_response(reader, line, complete=complete)
                         self._response_open = False
-                line = await self._read_upstream_line(reader)
+                line, complete = await self._read_response_line(reader)
+        except _ResponseTooLongError:
+            logger.warning(
+                "conn=%d upstream response line exceeds %d bytes; closing",
+                self.id,
+                _MAX_WHOLE_RESPONSE_LINE,
+            )
+            async with self._client_lock:
+                await self._send_bye(b"* BYE [LIMIT] Upstream response too long\r\n")
         except (ConnectionError, ssl.SSLError, OSError, asyncio.IncompleteReadError) as exc:
             logger.debug("conn=%d upstream stream ended: %r", self.id, exc)
+
+    async def _read_response_line(self, reader: asyncio.StreamReader) -> tuple[bytes, bool]:
+        """Read the next upstream response line, or only its first part.
+
+        A line the proxy must see whole (:meth:`_needs_whole_line`) is read whole, up to
+        ``_MAX_WHOLE_RESPONSE_LINE``. Any other line longer than the reader's buffer limit is
+        returned as its first part, and :meth:`_forward_response` streams the rest, so memory
+        does not grow with the line. A part is handed on once the reader's buffer limit is
+        exceeded or the line ends, so up to one buffer of a line can wait for more data.
+
+        Returns:
+            ``(data, complete)``: the line (``complete``) or its first part, ``b""`` at EOF.
+
+        Raises:
+            _ResponseTooLongError: If a line that must be read whole is too long.
+        """
+        part, done = await read_line_part(reader)
+        self._activity.touch()
+        if done or not self._needs_whole_line(part):
+            return part, done
+        parts = [part]
+        total = len(part)
+        while not done:
+            part, done = await read_line_part(reader)
+            self._activity.touch()
+            total += len(part)
+            if total > _MAX_WHOLE_RESPONSE_LINE:
+                raise _ResponseTooLongError
+            parts.append(part)
+        return b"".join(parts), True
+
+    def _needs_whole_line(self, start: bytes) -> bool:
+        """Whether a response line starting with ``start`` must be read whole.
+
+        Capability lists and status responses can be rewritten or update the session state,
+        tagged completions are matched to commands, and while the proxy's own lookup runs its
+        ``* SEARCH`` is diverted. Untagged data (``FETCH``, ``SEARCH``, ``LIST`` ...) and
+        ``+`` continuation requests are forwarded as they arrive. A line whose start cannot be
+        classified is read whole.
+        """
+        if start.startswith(b"+"):
+            return False
+        m = _UNTAGGED_NAME_RE.match(start)
+        if m is None:
+            return True  # tagged, or unrecognized
+        name = m.group(1).upper()
+        if name in _WHOLE_UNTAGGED:
+            return True
+        return name == b"SEARCH" and self._internal is not None
 
     def _divert_internal(self, line: bytes) -> bool:
         """Consume responses to the proxy's own command. Returns ``True`` if consumed."""
@@ -717,22 +797,60 @@ class Connection:
         self._continuation = None
         self._continuation_active = False
 
-    async def _forward_response(self, reader: asyncio.StreamReader, line: bytes) -> None:
-        """Forward one response, including literals, while holding the client lock."""
+    async def _forward_response(
+        self, reader: asyncio.StreamReader, line: bytes, *, complete: bool
+    ) -> None:
+        """Forward one response, including literals, while holding the client lock.
+
+        ``line`` is the response's first line, or only its first part if ``complete`` is
+        false. The rest of a long line is streamed in parts, and only its last bytes are kept
+        to find a literal marker.
+        """
         client = self.client.writer
-        await self._write_long(client, rewrite_capabilities(line, self._capability_policy()))
-        # Status responses (* OK/NO/BAD/BYE/PREAUTH and tagged OK/NO/BAD) and "+"
-        # continuation requests cannot carry literals; skip literal detection to avoid
-        # misframing their free text as literal data.
-        if not line.startswith(b"+") and not _STATUS_RESPONSE_RE.match(line):
-            while (literal := literal_at_end(line)) is not None:
-                await self._copy(reader, client, literal.size, inbound=False)
-                line = await self._read_upstream_line(reader)
-                if not line:
-                    break
-                self._count_out(line)
-                await self._write_long(client, line)
+        if complete:
+            await self._write_long(client, rewrite_capabilities(line, self._capability_policy()))
+            # Status responses (* OK/NO/BAD/BYE/PREAUTH and tagged OK/NO/BAD) and "+"
+            # continuation requests cannot carry literals; skip literal detection to avoid
+            # misframing their free text as literal data.
+            if line.startswith(b"+") or _STATUS_RESPONSE_RE.match(line):
+                await client.drain()
+                return
+            tail = line[-LITERAL_TAIL:]
+        else:
+            tail = await self._stream_line(reader, line)
+        while (literal := literal_at_end(tail)) is not None:
+            await self._copy(reader, client, literal.size, inbound=False)
+            part, done = await read_line_part(reader)
+            if not part:
+                break
+            self._count_out(part)
+            if done:
+                await self._write_long(client, part)
+                tail = part[-LITERAL_TAIL:]
+            else:
+                tail = await self._stream_line(reader, part)
         await client.drain()
+
+    async def _stream_line(self, reader: asyncio.StreamReader, first: bytes) -> bytes:
+        """Forward a long line part by part, starting with ``first``, already counted.
+
+        Returns:
+            The line's last :data:`LITERAL_TAIL` bytes.
+        """
+        client = self.client.writer
+        tail = first[-LITERAL_TAIL:]
+        part = first
+        while True:
+            await self._write_long(client, part)
+            await client.drain()
+            part, done = await read_line_part(reader)
+            if part:
+                self._count_out(part)
+                tail = (tail + part)[-LITERAL_TAIL:]
+            if done:
+                break
+        await self._write_long(client, part)
+        return tail
 
     # -- helpers --------------------------------------------------------------------------
 
@@ -763,10 +881,6 @@ class Connection:
         return await read_line(
             self.client.reader, _MAX_CLIENT_LINE, on_progress=self._activity.touch
         )
-
-    async def _read_upstream_line(self, reader: asyncio.StreamReader) -> bytes:
-        """Read one response line from upstream; partial progress counts as activity."""
-        return await read_line(reader, on_progress=self._activity.touch)
 
     async def _write_long(self, writer: asyncio.StreamWriter, data: bytes) -> None:
         """Write ``data``; past one chunk, drain each chunk and count it as activity.
