@@ -107,7 +107,7 @@ async def test_id_response_literals_are_not_forwarded(
 ) -> None:
     async def literal_id(self: _Session, tag: str, args: list, uid: bool) -> None:
         self.send(
-            b'* ID ("name" {5}\r\nCaf\xc3\xa9 "vendor" {3}\r\nX{}\r\n)\r\n'
+            b'* ID ("name" {5}\r\nCaf\xc3\xa9 "vendor" {3}\r\nX{})\r\n'
             + f"{tag} OK ID completed.\r\n".encode()
         )
 
@@ -115,7 +115,9 @@ async def test_id_response_literals_are_not_forwarded(
     proxy = await forwarding_proxy(fake)
     try:
         c = await ImapClient.connect(proxy.port)
-        assert (await c.command("l", "LOGIN alice@example.com secret"))[-1].startswith(b"l OK")
+        login = await c.command("l", "LOGIN alice@example.com secret")
+        assert login[-1].startswith(b"l OK")
+        assert all(line.startswith((b"* ", b"l ")) for line in login), login
         assert (await c.command("n", "NOOP")) == [b"n OK NOOP completed.\r\n"]
         await c.close()
         transcript = bytes(c.transcript)
