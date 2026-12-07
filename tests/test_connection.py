@@ -15,6 +15,7 @@ from imap_semantic_proxy.proxy.connection import Connection, Endpoint
 from imap_semantic_proxy.proxy.server import ProxyServer
 from imap_semantic_proxy.proxy.tls import ServerTLS
 from tests.helpers import (
+    Handler,
     Upstream,
     client_context,
     echo_handler,
@@ -235,7 +236,8 @@ async def test_tls_listener(echo_upstream: Upstream, tmp_path: Path) -> None:
 
 async def flood_handler(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
     """Upstream that writes far more than a non-reading client's socket buffers can hold."""
-    w.write(b"* OK fake ready\r\n")
+    # One endless untagged data line: the proxy streams it rather than reading it whole.
+    w.write(b"* OK fake ready\r\n* SEARCH ")
     chunk = b"x" * 65536
     with contextlib.suppress(ConnectionError):
         for _ in range(1024):  # 64 MiB
@@ -451,3 +453,190 @@ async def test_cancelled_close_before_helpers_run_releases_sockets(
     finally:
         monkeypatch.setattr("imap_semantic_proxy.proxy.connection._CLOSE_TIMEOUT_S", 0.3)
         await asyncio.wait_for(proxy.close(), 5)
+
+
+# -- long upstream lines (issue #22) ----------------------------------------------------------
+
+
+async def serve(handler: Handler, **proxy_config: float) -> tuple[Upstream, ProxyServer]:
+    up = Upstream(handler)
+    port = await up.start()
+    proxy = await start_proxy(make_config(port, **proxy_config))
+    return up, proxy
+
+
+_LAG = 2 * 64 * 1024  # what a stalled streamed line may keep back: up to one reader buffer
+
+
+async def test_long_data_line_is_streamed() -> None:
+    """A long untagged data line reaches the client before upstream has even finished it."""
+    body = b" 1234567" * (2 * 1024 * 1024)  # 16 MiB
+    release = asyncio.Event()
+
+    async def handler(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        w.write(b"* OK ready\r\n* SEARCH" + body)
+        await w.drain()
+        await release.wait()
+        w.write(b"\r\n* 3 EXISTS\r\n")
+        await w.drain()
+        await r.read()
+
+    up, proxy = await serve(handler)
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        assert await r.readline() == b"* OK ready\r\n"
+        # All but the reader's last buffer (64 KiB) of the unterminated line arrives: the
+        # proxy does not wait for the line's end.
+        expected = b"* SEARCH" + body + b"\r\n"
+        head = await asyncio.wait_for(r.readexactly(len(expected) - _LAG), 10)
+        release.set()
+        rest = await asyncio.wait_for(r.readexactly(_LAG), 2)
+        assert head + rest == expected
+        assert await asyncio.wait_for(r.readline(), 2) == b"* 3 EXISTS\r\n"
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+@pytest.fixture
+def small_upstream_buffer(monkeypatch: pytest.MonkeyPatch) -> int:
+    """Read upstream with a 1 KiB buffer limit, so lines split where upstream pauses."""
+    limit = 1024
+
+    async def connect(self: Connection) -> Endpoint:
+        up = self.config.upstream
+        reader, writer = await asyncio.open_connection(up.host, up.port, limit=limit)
+        return Endpoint(reader, writer)
+
+    monkeypatch.setattr(Connection, "_connect_upstream", connect)
+    return limit
+
+
+async def test_literal_marker_split_across_parts(small_upstream_buffer: int) -> None:
+    # Literal data that would be rewritten if it were mistaken for a response line.
+    literal = b"\r\n* CAPABILITY IMAP4rev1 COMPRESS=DEFLATE\r\n"
+    pad = b"p" * (3 * small_upstream_buffer)
+    writes = [
+        b'* 1 FETCH (X-PAD "' + pad + b'" BODY[] {' + b"%d" % len(literal),
+        b"}\r\n" + literal[:10],
+        literal[10:] + b' X-PAD "' + pad + b'" BODY[TEXT] ~{',
+        b"%d}\r\n" % len(literal) + literal + b")\r\n",
+    ]
+
+    async def handler(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        w.write(b"* OK ready\r\n")
+        for data in writes:
+            w.write(data)
+            await w.drain()
+            await asyncio.sleep(0.1)  # the proxy reads each write as its own part
+        w.write(b"* 2 EXISTS\r\n")
+        await w.drain()
+        await r.read()
+
+    up, proxy = await serve(handler)
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        expected = b"".join(writes) + b"* 2 EXISTS\r\n"
+        assert await asyncio.wait_for(r.readexactly(len(expected)), 5) == expected
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+async def test_long_capability_line_is_still_rewritten() -> None:
+    caps = b" X-" + b" X-".join(b"%06d" % i for i in range(20_000))  # about 180 KB
+    line = b"* CAPABILITY IMAP4rev1" + caps + b" COMPRESS=DEFLATE\r\n"
+
+    async def handler(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        w.write(b"* OK ready\r\n" + line)
+        await w.drain()
+        await r.read()
+
+    up, proxy = await serve(handler)
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        got = await asyncio.wait_for(read_line(r), 5)
+        assert got == b"* CAPABILITY IMAP4rev1" + caps + b"\r\n"  # COMPRESS removed
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        b"* OK [CAPABILITY IMAP4rev1 STARTTLS",  # a greeting that must be rewritten
+        b"a1 OK [CAPABILITY IMAP4rev1",  # a tagged completion
+    ],
+)
+async def test_over_limit_whole_line_ends_session(
+    start: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("imap_semantic_proxy.proxy.connection._MAX_WHOLE_RESPONSE_LINE", 200_000)
+    first = b"" if start.startswith(b"*") else b"* OK ready\r\n"
+
+    async def handler(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        w.write(first + start + b" X" * 150_000 + b"]\r\n")
+        await w.drain()
+        await r.read()
+
+    up, proxy = await serve(handler)
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        if first:
+            assert await r.readline() == first
+        # Nothing of the line is forwarded unrewritten; the session ends instead.
+        rest = await asyncio.wait_for(r.read(), 5)
+        assert rest == b"* BYE [LIMIT] Upstream response too long\r\n"
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+async def test_idle_timeout_inside_streamed_line_closes_without_bye() -> None:
+    partial = b"* SEARCH" + b" 1234567" * 125_000  # 1 MB, never finished
+
+    async def handler(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        w.write(b"* OK ready\r\n" + partial)
+        await w.drain()
+        await r.read()
+
+    up, proxy = await serve(handler, idle_timeout_s=0.3)
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        got = await asyncio.wait_for(r.read(), 3)
+        assert len(got) >= len(partial) - _LAG
+        assert partial.startswith(got)  # no BYE inside the partly forwarded line
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
+
+
+async def test_long_continuation_request_carries_no_literal() -> None:
+    """A "{4}" at the end of a long "+" line is text: the next line is a response."""
+    plus = b"+ " + b"x" * 70_000 + b" {4}\r\n"
+
+    async def handler(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        w.write(b"* OK ready\r\n" + plus + b"* CAPABILITY IMAP4rev1 COMPRESS=DEFLATE\r\n")
+        await w.drain()
+        await r.read()
+
+    up, proxy = await serve(handler)
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        assert await asyncio.wait_for(read_line(r), 5) == plus
+        # Read as a response line, so it is rewritten (COMPRESS removed).
+        assert await asyncio.wait_for(r.readline(), 5) == b"* CAPABILITY IMAP4rev1\r\n"
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
