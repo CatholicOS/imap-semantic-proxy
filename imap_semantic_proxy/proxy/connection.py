@@ -818,6 +818,9 @@ class Connection:
             tail = line[-LITERAL_TAIL:]
         else:
             tail = await self._stream_line(reader, line)
+            if line.startswith(b"+"):  # as above: a continuation request carries no literal
+                await client.drain()
+                return
         while (literal := literal_at_end(tail)) is not None:
             await self._copy(reader, client, literal.size, inbound=False)
             part, done = await read_line_part(reader)

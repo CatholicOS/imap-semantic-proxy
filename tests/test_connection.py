@@ -618,3 +618,25 @@ async def test_idle_timeout_inside_streamed_line_closes_without_bye() -> None:
     finally:
         await proxy.close()
         await up.stop()
+
+
+async def test_long_continuation_request_carries_no_literal() -> None:
+    """A "{4}" at the end of a long "+" line is text: the next line is a response."""
+    plus = b"+ " + b"x" * 70_000 + b" {4}\r\n"
+
+    async def handler(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        w.write(b"* OK ready\r\n" + plus + b"* CAPABILITY IMAP4rev1 COMPRESS=DEFLATE\r\n")
+        await w.drain()
+        await r.read()
+
+    up, proxy = await serve(handler)
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+        await r.readline()  # greeting
+        assert await asyncio.wait_for(read_line(r), 5) == plus
+        # Read as a response line, so it is rewritten (COMPRESS removed).
+        assert await asyncio.wait_for(r.readline(), 5) == b"* CAPABILITY IMAP4rev1\r\n"
+        w.close()
+    finally:
+        await proxy.close()
+        await up.stop()
