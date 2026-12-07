@@ -19,8 +19,8 @@ Same `~` convention as the companion Roundcube plugin.
 - Base URL: `http://127.0.0.1:8095`
 - Auth: `Authorization: Bearer <token>` (token from config)
 - Health: `GET /health` → `{"status": "ok"}`
-- Search: `POST /search` body `{"user": "john@example.com", "query": "...", "limit": 50}`
-- Response: `[{"folder": "INBOX", "uid": 1234, "score": 0.92}, ...]` ranked descending
+- Search: `POST /search` body `{"mailbox": "john@example.com", "query": "...", "limit": 50}`
+- Response: `{"mailbox": "...", "indexed": true, "total": 2, "query_ms": 12, "results": [{"folder": "INBOX", "uid": 1234, "uidvalidity": 1490877441, "msg_date": "...", "has_attachment": false, "score": 0.92}, ...]}` ranked descending; `indexed: false` means the mailbox has no index yet (fall back)
 - On timeout or error: fall through to Dovecot transparently with query minus `~`
 
 ## Package structure

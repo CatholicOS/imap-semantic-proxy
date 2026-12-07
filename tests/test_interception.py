@@ -26,6 +26,7 @@ class MockApi:
     """Scriptable stand-in for the semantic search API."""
 
     results: list[dict] = field(default_factory=list)
+    indexed: bool = True
     status: int = 200
     delay: float = 0.0
     requests: list[dict] = field(default_factory=list)
@@ -34,7 +35,17 @@ class MockApi:
         self.requests.append(json.loads(request.content))
         if self.delay:
             await asyncio.sleep(self.delay)
-        return httpx.Response(self.status, json=self.results)
+        body = self.requests[-1]
+        return httpx.Response(
+            self.status,
+            json={
+                "mailbox": body.get("mailbox"),
+                "indexed": self.indexed,
+                "total": len(self.results) if self.indexed else 0,
+                "query_ms": 1,
+                "results": self.results if self.indexed else [],
+            },
+        )
 
     def client(self, timeout_s: float = 1.0) -> SemanticClient:
         http = httpx.AsyncClient(transport=httpx.MockTransport(self.handler))
@@ -98,7 +109,7 @@ async def test_uid_search_semantic(fake: FakeImapServer, api: MockApi, proxy: Pr
     resp = await c.command("a1", 'UID SEARCH TEXT "~papal encyclicals on work"')
     # Ascending, scoped to INBOX, and UID 99 (not in the mailbox) dropped by Dovecot.
     assert resp == [b"* SEARCH 2 4\r\n", b"a1 OK SEARCH completed (semantic)\r\n"]
-    assert api.requests == [{"user": USER, "query": "papal encyclicals on work", "limit": 50}]
+    assert api.requests == [{"mailbox": USER, "query": "papal encyclicals on work", "limit": 50}]
     # Dovecot never saw the ~ query, only the proxy's UID lookup.
     assert search_commands(fake) == [b"UID SEARCH UID 2,4,99\r\n"]
     await c.close()
@@ -199,12 +210,15 @@ async def test_non_semantic_search_passes_through(
     await c.close()
 
 
-@pytest.mark.parametrize("failure", ["status", "timeout"])
+@pytest.mark.parametrize("failure", ["status", "timeout", "not_indexed"])
 async def test_api_failure_falls_back_to_dovecot(
     fake: FakeImapServer, api: MockApi, proxy: ProxyServer, failure: str
 ) -> None:
     if failure == "status":
         api.status = 500
+    elif failure == "not_indexed":
+        api.indexed = False  # no semantic index yet: keyword search still finds mail
+        api.results = hits(("INBOX", 2))
     else:
         api.delay = 2.0  # client timeout is 1 s
     c = await session(proxy)
