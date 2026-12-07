@@ -20,6 +20,9 @@ def test_example_config_loads() -> None:
     assert config.semantic.token == "changeme"
     assert config.semantic.timeout_s == 5.0
     assert config.proxy.max_connections == 500
+    assert config.monitoring.enabled
+    assert (config.monitoring.host, config.monitoring.port) == ("127.0.0.1", 8097)
+    assert config.log_format == "text"
 
 
 def test_empty_config_uses_defaults() -> None:
@@ -47,6 +50,10 @@ def test_url_trailing_slash_stripped() -> None:
         {"semantic": {"enabled": "yes"}},
         {"proxy": {"max_connections": 1.5}},
         {"log_level": "LOUD"},
+        {"log_format": "xml"},
+        {"monitoring": {"port": 70000}},
+        {"monitoring": {"enabled": 1}},
+        {"monitoring": {"path": "/x"}},
     ],
 )
 def test_invalid_config_rejected(data: object) -> None:
@@ -241,3 +248,12 @@ def test_main_check_config() -> None:
 
 def test_main_bad_config(tmp_path: Path) -> None:
     assert main(["--config", str(tmp_path / "missing.yaml")]) == 2
+
+
+def test_monitoring_and_log_format() -> None:
+    config = parse_config(
+        {"monitoring": {"enabled": False, "host": "::1", "port": 9100}, "log_format": "JSON"}
+    )
+    assert not config.monitoring.enabled
+    assert (config.monitoring.host, config.monitoring.port) == ("::1", 9100)
+    assert config.log_format == "json"

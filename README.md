@@ -69,6 +69,43 @@ cp config/config.example.yaml config/config.yaml
 python -m imap_semantic_proxy
 ```
 
+## Monitoring
+
+The proxy serves an HTTP endpoint on `127.0.0.1:8097` (the `monitoring` section of the config). It has no authentication, so keep it on loopback.
+
+- `GET /health` checks Dovecot and the semantic API live, and answers JSON:
+  - `ok`: both answer.
+  - `degraded`: the semantic API is down. Mail still works, because `~` searches fall back to Dovecot keyword search.
+  - `down`, with HTTP 503: Dovecot does not answer.
+
+  ```json
+  {"status": "degraded", "upstream": "ok", "semantic_api": "down", "active_connections": 4, "uptime_s": 3600, "version": "0.1.0"}
+  ```
+
+  Each check opens and logs out of one IMAP connection, which Dovecot logs as an aborted login.
+- `GET /metrics` answers the Prometheus text format, with metrics prefixed `imap_semantic_proxy_`:
+  - `connections_active`, `connections_total` and `connections_rejected_total`.
+  - `searches_total{path, reason}`. `path` is `semantic`, `fallback` or `passthrough`. For fallbacks, `reason` is `api_error`, `api_timeout`, `upstream_busy`, `no_mailbox`, `lookup_timeout` or `lookup_rejected`.
+  - `semantic_api_requests_total{outcome}` and the `semantic_api_latency_seconds` histogram.
+  - `bytes_received_total` and `bytes_sent_total`.
+
+  For example:
+
+  ```promql
+  sum(rate(imap_semantic_proxy_searches_total{path="semantic"}[5m])) * 60    # semantic searches/min
+  sum(rate(imap_semantic_proxy_semantic_api_requests_total{outcome!="ok"}[5m]))
+    / sum(rate(imap_semantic_proxy_semantic_api_requests_total[5m]))       # API error rate
+  histogram_quantile(0.99, rate(imap_semantic_proxy_semantic_api_latency_seconds_bucket[5m]))
+  ```
+
+`log_format: json` writes one JSON object per line. Key events carry structured fields:
+- `event`: `connection_opened`, `connection_closed` or `search`.
+- `conn`: the connection id.
+- `connection_closed` adds `duration_s`, `bytes_in` and `bytes_out`.
+- `search` adds `path` and `reason`, and, for semantic searches, `api_ms`, `hits`, `in_mailbox` and `matched`.
+
+Search queries are never logged. Pass-through searches are logged only at `DEBUG`.
+
 ## Deployment (planned)
 
 The proxy will ship as a systemd service (`imap-semantic-proxy.service`) listening on port 993, with Dovecot moved to `127.0.0.1:10143`. TLS certificates are shared from the existing Let's Encrypt chain managed by Plesk/acme.sh.

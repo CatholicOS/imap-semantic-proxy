@@ -34,6 +34,7 @@ import re
 import ssl
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import NoReturn
 
 from imap_semantic_proxy.config import Config
 from imap_semantic_proxy.imap.capability import CapabilityPolicy, rewrite_capabilities
@@ -55,8 +56,13 @@ from imap_semantic_proxy.imap.parser import (
 )
 from imap_semantic_proxy.imap.response import continuation, search_response, tagged
 from imap_semantic_proxy.imap.state import TRACKED_COMMANDS, SessionState
+from imap_semantic_proxy.monitoring.metrics import Metrics
 from imap_semantic_proxy.proxy.tls import upgrade_to_tls
-from imap_semantic_proxy.semantic.client import SemanticClient, SemanticSearchError
+from imap_semantic_proxy.semantic.client import (
+    SemanticClient,
+    SemanticSearchError,
+    SemanticTimeoutError,
+)
 from imap_semantic_proxy.semantic.mapper import (
     build_resolve_command,
     parse_search_response,
@@ -132,6 +138,14 @@ class _ClosedError(Exception):
     """Internal: the session must end now."""
 
 
+class _Fallback(Exception):
+    """Internal: answer this semantic search with Dovecot keyword search instead."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 @dataclass
 class _InternalCommand:
     """A command the proxy sent to Dovecot itself; its responses are not forwarded."""
@@ -173,6 +187,7 @@ class Connection:
         starttls_context: Callable[[], ssl.SSLContext] | None = None,
         upstream_context: ssl.SSLContext | None = None,
         semantic: SemanticClient | None = None,
+        metrics: Metrics | None = None,
     ) -> None:
         """Create a session for an accepted client connection.
 
@@ -187,6 +202,7 @@ class Connection:
             upstream_context: Client TLS context for the upstream connection, if any.
             semantic: Shared semantic API client. ``None`` disables interception, and the
                 proxy is then fully transparent.
+            metrics: Process-wide metrics to update; a private set when omitted.
         """
         self.id = next(_ids)
         self.client = Endpoint(reader, writer)
@@ -208,6 +224,7 @@ class Connection:
         # Pending answer to a synchronizing literal: True for "+", False if the command ended.
         self._literal_wait: tuple[str, asyncio.Future[bool]] | None = None
         self._semantic = semantic
+        self.metrics = metrics if metrics is not None else Metrics()
         # Tags forwarded to Dovecot and not yet completed; the event is set when there are none.
         self._outstanding: set[str] = set()
         self._upstream_idle = asyncio.Event()
@@ -236,7 +253,13 @@ class Connection:
 
     async def run(self) -> None:
         """Serve the session until it ends. Never raises for ordinary network errors."""
-        logger.info("conn=%d accepted from %s", self.id, self.peer)
+        started = asyncio.get_running_loop().time()
+        logger.info(
+            "conn=%d accepted from %s",
+            self.id,
+            self.peer,
+            extra={"event": "connection_opened", "conn": self.id, "peer": self.peer},
+        )
         try:
             try:
                 upstream = await self._connect_upstream()
@@ -257,11 +280,19 @@ class Connection:
         finally:
             self.state.on_disconnect()
             await self.close()
+            activity = self._activity
             logger.info(
                 "conn=%d closed (client->upstream %d bytes, upstream->client %d bytes)",
                 self.id,
-                self._activity.bytes_in,
-                self._activity.bytes_out,
+                activity.bytes_in,
+                activity.bytes_out,
+                extra={
+                    "event": "connection_closed",
+                    "conn": self.id,
+                    "duration_s": round(asyncio.get_running_loop().time() - started, 3),
+                    "bytes_in": activity.bytes_in,
+                    "bytes_out": activity.bytes_out,
+                },
             )
 
     async def close(self) -> None:
@@ -299,7 +330,7 @@ class Connection:
 
     async def _send_bye(self, line: bytes) -> None:
         with contextlib.suppress(Exception):
-            self.client.writer.write(line)
+            self._write_client(line)
             await asyncio.wait_for(self.client.writer.drain(), timeout=5)
 
     async def _relay(self) -> None:
@@ -350,7 +381,7 @@ class Connection:
                     # Cannot parse this as a tagged command while TLS is required; reply
                     # locally and do NOT forward upstream (prevents any bypass of the guard).
                     async with self._client_lock:
-                        self.client.writer.write(b"* BAD [PRIVACYREQUIRED] Use STARTTLS first\r\n")
+                        self._write_client(b"* BAD [PRIVACYREQUIRED] Use STARTTLS first\r\n")
                         await self.client.writer.drain()
                     continue
                 await self._forward_command(line, head)
@@ -439,51 +470,92 @@ class Connection:
         self._count_in(data[len(line) :])
         result = classify_search(data)
         if isinstance(result, PassThrough):
+            self.metrics.search("passthrough")
+            logger.debug(
+                "conn=%d search passed through",
+                self.id,
+                extra={"event": "search", "conn": self.id, "path": "passthrough"},
+            )
             await self._send_upstream(tag, result.raw)
             return
         # Not forwarded, but a reused outstanding tag still makes the session state unsafe.
         self.state.on_local(tag)
         try:
             numbers = await self._semantic_numbers(result)
-        except SemanticSearchError as exc:
-            logger.warning("conn=%d semantic search failed, using Dovecot: %s", self.id, exc)
-            numbers = None
-        if numbers is None:
+        except _Fallback as fallback:
+            self.metrics.search("fallback", fallback.reason)
             await self._send_upstream(tag, result.fallback)
             return
+        self.metrics.search("semantic")
         async with self._client_lock:
-            self.client.writer.write(
+            self._write_client(
                 search_response(numbers) + tagged(tag, "OK", "SEARCH completed (semantic)")
             )
             await self.client.writer.drain()
 
-    async def _semantic_numbers(self, search: SemanticSearch) -> list[int] | None:
-        """Run a semantic search. Returns ``None`` when the caller should fall back."""
+    async def _semantic_numbers(self, search: SemanticSearch) -> list[int]:
+        """Run a semantic search.
+
+        Raises:
+            _Fallback: If the search must be answered by Dovecot keyword search instead.
+        """
         assert self._semantic is not None
         if not await self._wait_upstream_idle():
-            logger.warning("conn=%d upstream busy; semantic search falls back", self.id)
-            return None
+            self._fall_back(logging.WARNING, "upstream_busy", "upstream busy")
         state = self.state
         mailbox = state.selected
         if state.user is None or mailbox is None:
-            logger.debug("conn=%d no user or mailbox; semantic search falls back", self.id)
-            return None
-        results = await self._semantic.search(state.user, search.query)
+            self._fall_back(logging.DEBUG, "no_mailbox", "no user or mailbox")
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        try:
+            results = await self._semantic.search(state.user, search.query)
+        except SemanticSearchError as exc:
+            timeout = isinstance(exc, SemanticTimeoutError)
+            self.metrics.api_request("timeout" if timeout else "error", loop.time() - started)
+            reason = "api_timeout" if timeout else "api_error"
+            self._fall_back(logging.WARNING, reason, f"semantic search failed: {exc}")
+        elapsed = loop.time() - started
+        self.metrics.api_request("ok", elapsed)
         uids = uids_for_mailbox(results, mailbox)
+        numbers = await self._resolve(uids, search) if uids else []
         logger.info(
-            "conn=%d semantic %s in %s: %d hits, %d in mailbox",
+            "conn=%d semantic %s in %s: %d hits, %d in mailbox, %d matched (API %d ms)",
             self.id,
             "UID SEARCH" if search.uid_mode else "SEARCH",
             mailbox.name,
             len(results),
             len(uids),
+            len(numbers),
+            round(elapsed * 1000),
+            extra={
+                "event": "search",
+                "conn": self.id,
+                "path": "semantic",
+                "hits": len(results),
+                "in_mailbox": len(uids),
+                "matched": len(numbers),
+                "api_ms": round(elapsed * 1000, 1),
+            },
         )
-        if not uids:
-            return []
-        return await self._resolve(uids, search)
+        return numbers
 
-    async def _resolve(self, uids: list[int], search: SemanticSearch) -> list[int] | None:
-        """Have Dovecot map candidate UIDs to the client's answer (see module docstring)."""
+    def _fall_back(self, level: int, reason: str, detail: str) -> NoReturn:
+        logger.log(
+            level,
+            "conn=%d %s; semantic search falls back to Dovecot",
+            self.id,
+            detail,
+            extra={"event": "search", "conn": self.id, "path": "fallback", "reason": reason},
+        )
+        raise _Fallback(reason)
+
+    async def _resolve(self, uids: list[int], search: SemanticSearch) -> list[int]:
+        """Have Dovecot map candidate UIDs to the client's answer (see module docstring).
+
+        Raises:
+            _Fallback: If Dovecot rejects the lookup or does not answer in time.
+        """
         assert self.upstream is not None
         tag = f"isp{self.id}.{next(self._internal_ids)}"
         internal = _InternalCommand(tag, asyncio.get_running_loop().create_future())
@@ -501,12 +573,14 @@ class Connection:
         try:
             # shield: on timeout the command stays registered so its late reply is still
             # diverted from the client.
-            return await asyncio.wait_for(
+            numbers = await asyncio.wait_for(
                 asyncio.shield(internal.done), self.config.proxy.connection_timeout_s
             )
         except TimeoutError:
-            logger.warning("conn=%d upstream did not answer the UID lookup", self.id)
-            return None
+            self._fall_back(logging.WARNING, "lookup_timeout", "UID lookup timed out")
+        if numbers is None:
+            self._fall_back(logging.WARNING, "lookup_rejected", "Dovecot rejected the UID lookup")
+        return numbers
 
     async def _wait_upstream_idle(self) -> bool:
         try:
@@ -519,7 +593,7 @@ class Connection:
 
     async def _send_continuation(self) -> None:
         async with self._client_lock:
-            self.client.writer.write(continuation())
+            self._write_client(continuation())
             await self.client.writer.drain()
 
     async def _send_upstream(self, tag: str, data: bytes) -> None:
@@ -645,7 +719,7 @@ class Connection:
             await self._reply(tag, b"BAD Data after STARTTLS")
             raise _ClosedError
         async with self._client_lock:
-            self.client.writer.write(f"{tag} OK Begin TLS negotiation now\r\n".encode())
+            self._write_client(f"{tag} OK Begin TLS negotiation now\r\n".encode())
             await self.client.writer.drain()
             # Second check: data may have arrived while we waited for _client_lock or
             # while the OK response was draining.  Such bytes would be read as post-TLS
@@ -668,7 +742,7 @@ class Connection:
     async def _reply(self, tag: str, text: bytes) -> None:
         """Send a tagged response line to the client."""
         async with self._client_lock:
-            self.client.writer.write(tag.encode("ascii") + b" " + text + b"\r\n")
+            self._write_client(tag.encode("ascii") + b" " + text + b"\r\n")
             await self.client.writer.drain()
 
     # -- upstream -> client ---------------------------------------------------------------
@@ -687,10 +761,12 @@ class Connection:
                 return
             line = greeting
             while line:
-                self._count_out(line)
                 # A line read only in part is never one the proxy diverts (see
                 # _needs_whole_line); observing needs only its start.
-                if not (complete and self._divert_internal(line)):
+                if complete and self._divert_internal(line):
+                    self._activity.touch()  # activity, but not sent to the client
+                else:
+                    self._count_out(line)
                     self._observe_response(line)
                     async with self._client_lock:
                         # Stays set if forwarding is interrupted part-way through the response.
@@ -900,12 +976,19 @@ class Connection:
             await writer.drain()
             self._activity.touch()
 
+    def _write_client(self, data: bytes) -> None:
+        """Write bytes the proxy itself sends to the client, counting them as sent."""
+        self.client.writer.write(data)
+        self._count_out(data)
+
     def _count_in(self, data: bytes) -> None:
         self._activity.bytes_in += len(data)
+        self.metrics.add_bytes(inbound=len(data))
         self._activity.touch()
 
     def _count_out(self, data: bytes) -> None:
         self._activity.bytes_out += len(data)
+        self.metrics.add_bytes(outbound=len(data))
         self._activity.touch()
 
 

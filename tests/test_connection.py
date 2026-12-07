@@ -210,6 +210,9 @@ async def test_max_connections(echo_upstream: Upstream) -> None:
         assert await r1.readline() == b"* OK fake ready\r\n"
         r2, _w2 = await asyncio.open_connection("127.0.0.1", proxy.port)
         assert (await asyncio.wait_for(r2.readline(), 2)).startswith(b"* BYE")
+        text = proxy.metrics.render()
+        assert "imap_semantic_proxy_connections_rejected_total 1\n" in text
+        assert "imap_semantic_proxy_connections_active 1\n" in text
     finally:
         await proxy.close()
 
