@@ -2,7 +2,7 @@
 # Copy to config/config.yaml and adjust. config/config.yaml is git-ignored.
 
 listen:
-  host: "0.0.0.0"
+  host: "0.0.0.0"   # "*" for every interface, IPv4 and IPv6
   port: 993
   tls:
     # PEM certificate chain and private key for client-facing TLS.
@@ -21,6 +21,10 @@ upstream:
   tls_verify: true    # verify the upstream certificate when tls is true
   # ca_file: "/etc/ssl/certs/dovecot-ca.pem"
   # server_hostname: "mail.example.com"
+  # Send Dovecot each client's address (IMAP ID x-originating-ip) so its logs, auth
+  # penalties and fail2ban see the client instead of 127.0.0.1. Requires
+  # login_trusted_networks = 127.0.0.1 in Dovecot.
+  forward_client_ip: false
 
 semantic:
   url: "http://127.0.0.1:8095"

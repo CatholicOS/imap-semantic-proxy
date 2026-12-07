@@ -59,7 +59,7 @@ class ListenConfig:
     """Where the proxy accepts client connections.
 
     Attributes:
-        host: Interface address to bind.
+        host: Interface address to bind; ``"*"`` binds every interface, IPv4 and IPv6.
         port: TCP port to bind.
         tls: Client-facing TLS settings.
     """
@@ -80,6 +80,9 @@ class UpstreamConfig:
         tls_verify: Verify the upstream certificate and host name when ``tls`` is on.
         ca_file: CA bundle used to verify upstream, instead of the system store.
         server_hostname: Name to verify and send as SNI; defaults to ``host``.
+        forward_client_ip: Send Dovecot each client's address with ``ID`` before login, so
+            its logs and authentication penalties see the client, not the proxy. Dovecot must
+            list the proxy's address in ``login_trusted_networks``.
     """
 
     host: str = "127.0.0.1"
@@ -88,6 +91,7 @@ class UpstreamConfig:
     tls_verify: bool = True
     ca_file: Path | None = None
     server_hostname: str | None = None
+    forward_client_ip: bool = False
 
 
 @dataclass(frozen=True)
@@ -302,7 +306,9 @@ def parse_config(data: Any) -> Config:
 
     up_raw = _mapping(root.get("upstream", {}), "upstream")
     _reject_unknown(
-        up_raw, {"host", "port", "tls", "tls_verify", "ca_file", "server_hostname"}, "upstream"
+        up_raw,
+        {"host", "port", "tls", "tls_verify", "ca_file", "server_hostname", "forward_client_ip"},
+        "upstream",
     )
     server_hostname = up_raw.get("server_hostname")
     upstream = UpstreamConfig(
@@ -315,6 +321,10 @@ def parse_config(data: Any) -> Config:
         ca_file=_opt_path(up_raw.get("ca_file"), "upstream.ca_file"),
         server_hostname=(
             None if server_hostname is None else _str(server_hostname, "upstream.server_hostname")
+        ),
+        forward_client_ip=_bool(
+            up_raw.get("forward_client_ip", UpstreamConfig.forward_client_ip),
+            "upstream.forward_client_ip",
         ),
     )
 

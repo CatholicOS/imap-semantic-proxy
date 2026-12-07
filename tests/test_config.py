@@ -257,3 +257,12 @@ def test_monitoring_and_log_format() -> None:
     assert not config.monitoring.enabled
     assert (config.monitoring.host, config.monitoring.port) == ("::1", 9100)
     assert config.log_format == "json"
+
+
+def test_forward_client_ip_and_listen_all() -> None:
+    config = parse_config({"listen": {"host": "*"}, "upstream": {"forward_client_ip": True}})
+    assert config.listen.host == "*"
+    assert config.upstream.forward_client_ip
+    assert not parse_config({}).upstream.forward_client_ip
+    with pytest.raises(ConfigError):
+        parse_config({"upstream": {"forward_client_ip": "yes"}})
