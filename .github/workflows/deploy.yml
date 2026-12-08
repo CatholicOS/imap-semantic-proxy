@@ -49,6 +49,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ env.TAG }}
+      - name: Check the tag matches the package version
+        # Only for a new tag: redeploying an older tag (a rollback) must still work.
+        if: github.event_name == 'push'
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' imap_semantic_proxy/__init__.py)
+          [ "$TAG" = "v$version" ] || { echo "tag $TAG does not match __version__ $version"; exit 1; }
       - name: Build release tarball
         run: |
           # The checkout must be exactly the tagged commit.
