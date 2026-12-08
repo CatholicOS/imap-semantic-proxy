@@ -17,6 +17,17 @@ from imap_semantic_proxy.semantic.client import (
 Handler = Callable[[httpx.Request], httpx.Response]
 
 
+def found(*results: object) -> dict:
+    """A ``/search`` answer for an indexed mailbox."""
+    return {
+        "mailbox": "u",
+        "indexed": True,
+        "total": len(results),
+        "query_ms": 1,
+        "results": list(results),
+    }
+
+
 def make_client(handler: Handler, **kwargs: object) -> SemanticClient:
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     return SemanticClient("http://api.test/", "s3cret", http=http, **kwargs)  # type: ignore[arg-type]
@@ -29,10 +40,10 @@ async def test_search_request_and_parsing() -> None:
         seen.append(request)
         return httpx.Response(
             200,
-            json=[
+            json=found(
                 {"folder": "INBOX", "uid": 1234, "score": 0.92},
                 {"folder": "Archive", "uid": 7, "score": 0.5, "uidvalidity": 99},
-            ],
+            ),
         )
 
     client = make_client(handler, limit=25)
@@ -46,7 +57,7 @@ async def test_search_request_and_parsing() -> None:
     assert str(req.url) == "http://api.test/search"
     assert req.headers["Authorization"] == "Bearer s3cret"
     assert json.loads(req.content) == {
-        "user": "john@example.com",
+        "mailbox": "john@example.com",
         "query": "papal encyclicals on work",
         "limit": 25,
     }
@@ -57,7 +68,7 @@ async def test_search_limit_override() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content))
-        return httpx.Response(200, json=[])
+        return httpx.Response(200, json=found())
 
     await make_client(handler).search("u", "q", limit=5)
     assert bodies[0]["limit"] == 5
@@ -67,7 +78,7 @@ async def test_malformed_items_are_skipped() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
-            json=[
+            json=found(
                 {"folder": "INBOX", "uid": 1, "score": 0.9},
                 {"folder": "INBOX", "uid": "2", "score": 0.8},
                 {"folder": "INBOX", "uid": True, "score": 0.8},
@@ -80,7 +91,7 @@ async def test_malformed_items_are_skipped() -> None:
                 {"folder": "INBOX", "uid": 8, "uidvalidity": 2**32},
                 "garbage",
                 {"folder": "INBOX", "uid": 6},
-            ],
+            ),
         )
 
     results = await make_client(handler).search("u", "q")
@@ -93,7 +104,9 @@ async def test_malformed_items_are_skipped() -> None:
         httpx.Response(500, json={"error": "boom"}),
         httpx.Response(401, json={"error": "unauthorized"}),
         httpx.Response(200, content=b"not json"),
-        httpx.Response(200, json={"results": []}),
+        httpx.Response(200, json=[]),  # a bare list is not the API's answer
+        httpx.Response(200, json={"mailbox": "u", "results": None}),
+        httpx.Response(200, json={"mailbox": "u", "indexed": False, "total": 0, "results": []}),
     ],
 )
 async def test_search_errors(response: httpx.Response) -> None:
@@ -113,7 +126,7 @@ async def test_search_timeout() -> None:
 async def test_overall_deadline_enforced() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         await asyncio.sleep(5)  # a transport that never times out by itself
-        return httpx.Response(200, json=[])
+        return httpx.Response(200, json=found())
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     client = SemanticClient("http://api.test", "t", timeout_s=0.1, http=http)
@@ -165,7 +178,7 @@ async def test_shared_client_reused_and_closed() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        return httpx.Response(200, json=[])
+        return httpx.Response(200, json=found())
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     async with SemanticClient("http://api.test", "t", http=http) as client:

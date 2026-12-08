@@ -320,12 +320,33 @@ def _text(tok: object) -> str | None:
     return None
 
 
+_CRAM_DIGEST_RE = re.compile(rb"[0-9a-f]{32}")
+_DIGEST_DIRECTIVE_RE = re.compile(
+    rb'\s*([A-Za-z0-9-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^,"]*))\s*(?:,|$)'
+)
+
+
+def _digest_directives(data: bytes) -> dict[bytes, bytes]:
+    """Parse a DIGEST-MD5 response into its directives (names lower-cased, values unquoted)."""
+    fields: dict[bytes, bytes] = {}
+    pos = 0
+    while pos < len(data):
+        m = _DIGEST_DIRECTIVE_RE.match(data, pos)
+        if m is None or m.end() == pos:
+            return {}  # malformed: trust none of it
+        quoted, plain = m.group(2), m.group(3)
+        value = re.sub(rb"\\(.)", rb"\1", quoted) if quoted is not None else plain.strip()
+        fields.setdefault(m.group(1).lower(), value)
+        pos = m.end()
+    return fields
+
+
 def sasl_user(mechanism: str, responses: list[bytes]) -> str | None:
     """Extract the user identity from a SASL exchange's client responses.
 
-    Supports PLAIN, LOGIN, XOAUTH2, OAUTHBEARER and SCRAM-* (``n=``). For PLAIN and
-    OAUTHBEARER the authorization identity wins when present, because that is the mailbox the
-    session acts on.
+    Supports PLAIN, LOGIN, CRAM-MD5, DIGEST-MD5, XOAUTH2, OAUTHBEARER and SCRAM-* (``n=``).
+    For PLAIN, DIGEST-MD5 and OAUTHBEARER the authorization identity wins when present,
+    because that is the mailbox the session acts on.
 
     Args:
         mechanism: The upper-cased SASL mechanism name.
@@ -353,6 +374,14 @@ def sasl_user(mechanism: str, responses: list[bytes]) -> str | None:
             user = parts[0] or parts[1]
     elif mechanism == "LOGIN":
         user = first
+    elif mechanism == "CRAM-MD5":
+        # RFC 2195: the user name, a space, and the digest as 32 lowercase hex digits.
+        name, _, digest = first.rpartition(b" ")
+        user = name if _CRAM_DIGEST_RE.fullmatch(digest) else None
+    elif mechanism == "DIGEST-MD5":
+        # RFC 2831 digest-response: comma-separated directives, values quoted or not.
+        fields = _digest_directives(first)
+        user = fields.get(b"authzid") or fields.get(b"username")
     elif mechanism == "XOAUTH2":
         m = re.match(rb"user=([^\x01]*)", first)
         user = m.group(1) if m else None

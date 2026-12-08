@@ -104,7 +104,10 @@ class SemanticClient:
     async def search(
         self, user: str, query: str, *, limit: int | None = None
     ) -> list[SemanticResult]:
-        """Run a semantic search for ``user``.
+        """Run a semantic search in ``user``'s mailbox.
+
+        The API answers ``{"mailbox": ..., "indexed": bool, "total": int, "results": [...]}``,
+        each result carrying ``folder``, ``uid``, ``uidvalidity`` and ``score``.
 
         Args:
             user: The mailbox owner, as authenticated with IMAP.
@@ -115,15 +118,18 @@ class SemanticClient:
             Results in the API's ranking order (best first). Malformed entries are skipped.
 
         Raises:
-            SemanticSearchError: On timeout, transport error, non-2xx status or a body that is
-                not a JSON list.
+            SemanticSearchError: On timeout, transport error, non-2xx status, a malformed
+                body, or a mailbox the API has not indexed (no results would be wrong then:
+                keyword search can still find messages).
         """
-        payload = {"user": user, "query": query, "limit": limit or self.limit}
+        payload = {"mailbox": user, "query": query, "limit": limit or self.limit}
         data = await self._request("POST", "/search", json=payload)
-        if not isinstance(data, list):
-            raise SemanticSearchError("search response is not a JSON list")
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            raise SemanticSearchError("search response has no results list")
+        if data.get("indexed") is False:
+            raise SemanticSearchError("mailbox is not indexed")
         results = []
-        for item in data:
+        for item in data["results"]:
             result = _parse_result(item)
             if result is None:
                 logger.warning("skipping malformed semantic result: %r", item)
