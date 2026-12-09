@@ -2,9 +2,12 @@
 requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
+[tool.hatch.version]
+path = "imap_semantic_proxy/__init__.py"
+
 [project]
 name = "imap-semantic-proxy"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Transparent asyncio IMAP proxy that routes ~-prefixed SEARCH queries to a semantic search API"
 readme = "README.md"
 license = "MIT"
